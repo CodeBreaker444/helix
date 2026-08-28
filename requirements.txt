@@ -1,0 +1,16 @@
+# Core — the learned HELIX watermark (train / embed / detect / benchmark)
+numpy>=1.24
+scipy>=1.10
+matplotlib>=3.7
+pillow>=9.5
+torch>=2.0
+torchvision>=0.15
+
+# Public-key provenance demo (helix_pubkey_demo.py)
+cryptography>=41.0
+
+# Optional, for the Stable Diffusion reference (helix_reference.py): heavy
+# diffusers
+# transformers
+# open_clip_torch
+# galois            # BCH error-correcting code

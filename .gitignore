@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+
+# HELIX run artifacts
+ours/
+openai/
+results.json
+*.helix.json
+_purify_*.png
+_contact_sheet.png
+_cat_offon_check.png
+paper_examples*.png
+paper_examples*.pdf
+
+# LaTeX build
+paper/*.aux
+paper/*.log
+paper/*.out
+paper/*.toc
+l1.txt
+l2.txt
+
+# Models / weights (never commit)
+*.safetensors
+*.gguf
+flux-schnell*/

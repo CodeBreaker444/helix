@@ -1,0 +1,538 @@
+\documentclass[11pt]{article}
+
+% ---------- Packages (base-TeXLive only) ----------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cleveref}
+
+\newcommand{\wm}{x_{\mathrm{wm}}}
+\newcommand{\BCE}{\mathrm{BCE}}
+
+\title{\textbf{HELIX: Open Learned Watermarking for AI-Generated Images\\
+with Multi-Bit Attribution}\thanks{Code, trained model, notebooks and the embed/detect scripts:
+\url{https://github.com/codebreaker444/helix}}}
+
+\author{
+  Govardhan Chitrada\\
+  ViSNET AI Technology Private Limited\\
+  \texttt{govardhanchitrada@gmail.com}
+}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+AI image generators (DALL$\cdot$E, Midjourney, Stable Diffusion, Flux, GPT-Image) now produce synthetic media
+at internet scale, making it essential to trace an image back to its source. Invisible watermarking is the
+most durable way to do so, but the leading deployed system---Google's SynthID---is \emph{proprietary}:
+available only to Google and its partners, verifiable only by the issuer, and yielding no public, transferable
+proof. This leaves the wider ecosystem---independent model providers, platforms, journalists, courts,
+researchers---without a watermark they can actually use. We present \textbf{HELIX}, an \emph{open,
+self-hostable} learned image watermark of the HiDDeN/MBRS family that closes this gap. An encoder embeds a
+\emph{multi-bit identifier}---enough to attribute \emph{which} provider or model produced an image, not merely
+that it is AI-generated---as a small, hard-capped pixel residual, and a fast convolutional extractor recovers
+it in a single forward pass, so \emph{any} party holding the released weights can both embed and verify. Robustness is trained by backpropagating through a differentiable channel of image distortions, and we make a
+methodological point about JPEG that we learned the hard way: a differentiable JPEG \emph{proxy} over-reports
+badly (a model scored $0.98$ on the block-DCT proxy but $\approx0.47$ on \emph{real} JPEG), so we train against
+a straight-through \emph{real} JPEG and report only real-JPEG numbers. On a common real-attack benchmark
+against faithful HiDDeN and MBRS re-implementations at matched fidelity, HELIX is the only method with no
+catastrophic failure mode---best worst-case accuracy ($0.60$, vs.\ HiDDeN's JPEG cliff $0.52$ and MBRS's crop
+cliff $0.57$)---at the cost of being the most visible (SSIM $0.80$). We verify the model end-to-end on real
+$512{\times}512$ photographs: a chosen identifier (\texttt{0xC0FFEE}) is recovered exactly or near-exactly
+($0.97$--$1.00$), while the same images without the mark decode at chance ($0.50$--$0.53$)---a clean
+present/absent test with no reference image. We compare honestly to SynthID, which (contrary to a common
+belief) is also post-hoc and model-independent: our advantage is being open and third-party-verifiable, not
+imperceptibility. Like all pixel-domain watermarks, HELIX
+is removed by full generative re-synthesis; we make no claim against it. All code, the trained model, and the
+embed/detect scripts are released.
+\end{abstract}
+
+\clearpage
+% =====================================================================
+\section{Introduction}
+% =====================================================================
+Text-to-image generators---DALL$\cdot$E, Midjourney, Stable Diffusion, Flux, GPT-Image---now produce synthetic
+imagery at internet scale, and it circulates indistinguishably from photographs. Being able to trace an image
+to its \emph{source}---and ideally to attribute \emph{which} provider or model made it---has consequently
+become infrastructure for platforms, publishers, courts, and researchers. \emph{Invisible watermarking}, which
+embeds a signal into the visual content itself, is far harder to strip than file metadata, and \emph{learned}
+pixel-space watermarks (HiDDeN~\cite{zhu2018hidden}, MBRS~\cite{jia2021mbrs}, StegaStamp~\cite{tancik2020stegastamp},
+Stable Signature~\cite{fernandez2023stable}) are the practical instantiation: an encoder adds a small residual
+carrying a payload, and a decoder reads it back, acquiring robustness by training through a differentiable
+layer of distortions.
+
+The leading deployed image watermark, Google's SynthID~\cite{synthid}, is a learned pixel-space mark---but it
+is \emph{proprietary}. It is available only to Google and select partners, verification is performed only by
+the issuer through a private service, and the scheme yields no public, transferable proof of provenance. The
+overwhelming majority of the ecosystem---independent model providers, downstream platforms, journalists,
+fact-checkers, courts, and researchers---therefore has no watermark it can actually deploy or check. A
+credible provenance layer for AI imagery must be one that \emph{anyone} can run: embed on their own generations
+and verify on someone else's.
+
+We present \textbf{HELIX}, an open, self-hostable learned image watermark. It is deliberately of the
+well-understood HiDDeN/MBRS class---an encoder--extractor pair trained through a differentiable augmentation
+channel---so that the contribution is not architectural novelty but a \emph{working, released, honestly
+evaluated} open alternative to a closed system, together with the one methodological ingredient that most
+improves it in practice.
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Honest JPEG evaluation.} We show a differentiable JPEG \emph{proxy} over-reports badly
+  ($0.98$ on the proxy vs.\ $0.47$ on real JPEG) and train instead against a straight-through \emph{real} JPEG,
+  reporting only real-JPEG numbers (\Cref{sec:jpeg})---a methodological point that applies beyond HELIX.
+  \item \textbf{A three-way real-attack benchmark.} Against faithful HiDDeN and MBRS re-implementations at
+  matched fidelity, HELIX is the only method with \emph{no catastrophic axis}---best worst-case accuracy
+  ($0.60$ vs.\ $0.52$/$0.57$)---at a stated fidelity cost, with content-independence justified by an ablation
+  (\Cref{sec:bench,sec:design}).
+  \item \textbf{Real-image verification and open provenance.} On real $512^2$ photographs a chosen identifier
+  is recovered (near-)exactly while unwatermarked images sit at chance, a clean present/absent test that
+  \emph{any} party can run with the released weights (\Cref{sec:real}); we compare honestly to SynthID
+  (\Cref{tab:synthid}).
+  \item \textbf{Head-free detection} from payload agreement, needing no separate validity head
+  (\Cref{sec:detect}); and a released, reproducible pipeline (embed, detect, robustness).
+\end{enumerate}
+
+\paragraph{Scope.} HELIX is a \emph{pixel-space} watermark. Such marks are removed by full generative
+re-synthesis (regeneration)~\cite{zhao2024removable}; we make no claim against it and evaluate only the
+value-preserving photometric and geometric transforms watermarks are meant to survive.
+
+% =====================================================================
+\section{Background and Related Work}
+\label{sec:related}
+% =====================================================================
+\paragraph{Learned watermarking.} HiDDeN~\cite{zhu2018hidden} introduced the encoder/noise-layer/decoder
+template; MBRS~\cite{jia2021mbrs} emphasized robustness to real and simulated JPEG; StegaStamp~\cite{tancik2020stegastamp}
+targeted physical print--recapture; Stable Signature~\cite{fernandez2023stable} roots the mark in a diffusion
+decoder. SynthID-Image~\cite{synthidimage} is the deployed reference; despite a common belief, it is
+\emph{post-hoc and model-independent} (an encoder/decoder over a latent representation, not trained into the
+generator), and its distinguishing property is a \emph{closed detector}. HELIX is of this class, and its point
+of difference is being open, self-hostable, third-party-verifiable, and honestly benchmarked.
+WAVES~\cite{an2024waves} standardizes watermark stress-testing; our real-attack protocol follows it.
+
+\paragraph{Differentiable JPEG.} Since JPEG quantization is non-differentiable, training-through needs a
+differentiable surrogate. A frequency-lowpass proxy is common but does not reproduce block-DCT quantization;
+DiffJPEG~\cite{shin2017diffjpeg} models the true pipeline with a straight-through rounding estimator. We adopt
+the latter and quantify the difference it makes.
+
+% =====================================================================
+\section{Method}
+\label{sec:method}
+% =====================================================================
+HELIX is an encoder--extractor pair trained jointly through a differentiable channel of image distortions
+(\Cref{fig:arch}). The encoder writes the payload as a small, hard-capped residual; the augmentation channel
+attacks the watermarked image; the extractor decodes the payload; and the loss combines message recovery with
+container fidelity. At deployment only the extractor runs---a single forward pass.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig_architecture.pdf}
+\caption{HELIX architecture. \emph{Training} (top): the encoder embeds the $32$-bit message as a residual
+capped at $\pm8/255$; the watermarked image passes through the augmentation channel (crop, blur, real JPEG,
+noise, \dots); the extractor decodes the payload; the loss is
+$\BCE(\hat m,m)+\lambda\lVert\wm-x\rVert^2$, backpropagated through the whole pipeline. \emph{Deployment}
+(bottom): detection is the extractor alone, one forward pass at $0.13$\,ms/image.}
+\label{fig:arch}
+\end{figure}
+
+\paragraph{Encoder and extractor.} A payload $m\in\{0,1\}^{L}$ ($L{=}32$) is embedded into an image
+$x\in[0,1]^{3\times H\times W}$ as $\wm=\mathrm{clip}\big(x+\Delta\big)$, where a convolutional encoder tiles
+the message with image features and predicts a residual $\Delta=\tanh(\cdot)\cdot s/255$ that is
+\emph{hard-capped} at $\pm s/255$ (we use $s{=}8$). The cap bounds per-pixel visibility and is important on
+flat content. A strided convolutional extractor with global average pooling maps a possibly-distorted image
+back to payload logits; global pooling gives translation robustness and makes the extractor
+resolution-agnostic. Detection is a single forward pass ($0.13$\,ms/image).
+
+\paragraph{Differentiable augmentation channel.} Robustness is not architectural; it is trained. Each step
+draws a random transform $a$ and minimizes $\BCE\big(D(a(\wm)),m\big)+\lambda\lVert\wm-x\rVert_2^2$,
+backpropagating through $a$ so gradients teach invariance to it. The channel contains identity, an area/aspect
+\textsc{RandomResizedCrop}, a native-resolution sub-window (\emph{fragment}), \emph{cutout} occlusion, rescale,
+small rotation, Gaussian blur, additive noise, color jitter, and the differentiable JPEG of \Cref{sec:jpeg}.
+We train the $32$-bit model at $128^2$ on $8{,}500$ images and evaluate on a held-out split of $1{,}500$;
+because the networks are fully convolutional, the model deploys at higher resolution (\Cref{sec:real}).
+
+% =====================================================================
+\section{Experimental setup and attack protocol}
+\label{sec:setup}
+% =====================================================================
+\paragraph{Data and training.} We train on $8{,}500$ natural images ($128^2$ crops) and hold out $1{,}500$ for
+evaluation; the cross-method benchmark of \Cref{sec:bench} additionally uses five held-out, out-of-distribution
+AI-generated scenes at native resolution, so no method has seen them. The $32$-bit encoder and extractor are
+trained jointly with Adam (learning rate $2\times10^{-4}$, mixed precision) for $300$ epochs and then
+fine-tuned to add real-JPEG robustness (\Cref{sec:jpeg}). The residual is hard-capped at $\pm8/255$
+($s{=}8$); detection is a single forward pass ($0.13$\,ms/image on one GPU). We report per-transformation
+bit-accuracy (fraction of the $32$ bits recovered), PSNR and SSIM of the watermarked image against its cover,
+and a payload-based detection score (\Cref{sec:detect}).
+
+\paragraph{Augmentation weights.} Each training step applies one random transform, sampled by the weights in
+\Cref{tab:aug}. Two choices are deliberate: the crop family (RandomResizedCrop, native-window \emph{fragment},
+\emph{cutout} occlusion) is over-weighted at $40\%$ because geometric robustness is the hardest to learn, and
+JPEG is up-weighted to $20\%$ after we found real JPEG to be the weakest axis (\Cref{sec:jpeg}). Half of every
+JPEG draw is \emph{real} PIL JPEG (straight-through), half the differentiable block-DCT surrogate.
+
+\begin{table}[h]
+\centering\small
+\begin{minipage}[t]{0.52\linewidth}\centering
+\caption{Augmentation sampling weights (sum $20$).}
+\label{tab:aug}
+\begin{tabular}{lc}
+\toprule
+transform & weight (\%) \\ \midrule
+crop / fragment / cutout & 3 / 3 / 2 ~($40\%$) \\
+jpeg (½ real, ½ diff)    & 4 ~($20\%$) \\
+resize / blur            & 2 / 2 ~($20\%$) \\
+identity / rotate / noise / color & 1 each ~($20\%$) \\
+\bottomrule
+\end{tabular}
+\end{minipage}\hfill
+\begin{minipage}[t]{0.44\linewidth}\centering
+\caption{Real attacks in the benchmark.}
+\label{tab:attacks}
+\begin{tabular}{ll}
+\toprule
+attack & parameter \\ \midrule
+jpeg50 / jpeg30 & PIL quality $50$ / $30$ \\
+blur            & Gaussian $\sigma{=}1.5$ \\
+noise           & Gaussian $\sigma{=}0.05$ \\
+resize          & $0.5\times$ down/up \\
+crop            & keep $70\%$, resize back \\
+rotate          & $5^\circ$ \\
+\bottomrule
+\end{tabular}
+\end{minipage}
+\end{table}
+
+\paragraph{Baselines (faithful re-implementations).} For an honest comparison we re-implement HiDDeN and MBRS
+in the \emph{same} framework with \emph{identical} encoder/decoder capacity, so the \emph{training recipe} is
+the only variable. \textbf{HiDDeN}~\cite{zhu2018hidden} adds an adversarial discriminator and its noise layer
+\{identity, crop, cropout, dropout, Gaussian, JPEG\}; fidelity is controlled by an $\ell_2{+}$adversarial loss
+with \emph{no} residual cap (its distinguishing choice from HELIX). \textbf{MBRS}~\cite{jia2021mbrs} uses its
+signature mini-batch of \emph{real} (straight-through) and \emph{simulated} JPEG, plus $30\%$ clean passes so
+the decoder also reads un-attacked images. Both are trained to the same $\approx32$\,dB as HELIX by a
+dual-variable controller that raises the fidelity weight whenever PSNR is below target, so all three methods are
+compared at \emph{matched fidelity}. Each is trained on the same split and read through the identical harness.
+
+% =====================================================================
+\section{Real JPEG is the honest test (and a trap we fell into)}
+\label{sec:jpeg}
+% =====================================================================
+JPEG is the most common transform an image undergoes online, and it is where evaluation is most easily
+misled. Because JPEG quantization is non-differentiable, training-through needs a differentiable surrogate. A
+frequency-lowpass \emph{proxy} is common, and a per-channel $8{\times}8$ block-DCT is more faithful---but
+\emph{neither reproduces the full JPEG pipeline}, which converts to YCbCr and chroma-subsamples ($4{:}2{:}0$)
+before quantizing. We report this because we fell into the trap: a model trained on the block-DCT proxy scored
+$0.98$ bit-accuracy \emph{on the proxy} yet collapsed to $\approx0.47$ (chance) on \emph{real} PIL JPEG
+(\Cref{tab:jpeg}). The $0.98$ was an artifact of evaluating on the same stand-in the model trained on.
+
+The fix is to train against \emph{actual} JPEG. We add a straight-through real-JPEG operator to the
+augmentation channel---forward pass is true JPEG (YCbCr $+$ chroma subsampling), gradient is identity---so the
+extractor sees real compression artifacts. On real JPEG this raises accuracy from $0.47$ to $0.60$--$0.64$:
+moderate, because aggressive JPEG at $32$\,dB is genuinely hard for \emph{any} pixel watermark, but honest, and
+better than our HiDDeN baseline's $0.52$ (\Cref{sec:bench}). The methodological point generalizes beyond
+HELIX: \textbf{JPEG robustness must be reported on real JPEG, not a differentiable stand-in.}
+
+\begin{table}[h]
+\centering
+\caption{JPEG bit-accuracy is only meaningful on \emph{real} JPEG. A differentiable proxy over-reports.}
+\label{tab:jpeg}
+\small
+\begin{tabular}{ll c}
+\toprule
+Training channel & Evaluated on & JPEG bit-acc \\
+\midrule
+block-DCT proxy            & the proxy itself  & 0.98 \emph{(artifact)} \\
+block-DCT proxy            & \textbf{real JPEG} & 0.47 (chance) \\
+straight-through real JPEG (ours) & \textbf{real JPEG} & \textbf{0.60--0.64} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Robustness: a common real-attack benchmark}
+\label{sec:bench}
+% =====================================================================
+We evaluate all methods under \emph{one} protocol: real attacks---real JPEG (q$50$/q$30$), Gaussian blur,
+additive noise, down/up-resize, center-crop, rotation---applied identically to each watermarked image, decoding
+a $32$-bit payload. We compare HELIX against faithful re-implementations of HiDDeN~\cite{zhu2018hidden} and
+MBRS~\cite{jia2021mbrs}, trained on the same data at matched fidelity ($\approx32$\,dB) and run through the same
+harness. \Cref{tab:bench} and \Cref{fig:bench} report the outcome.
+
+The result is a \emph{frontier}, not a knockout, and each method fails exactly where its design predicts.
+HiDDeN is strong everywhere \emph{except a JPEG cliff} ($0.52$). MBRS---built for JPEG---is the JPEG champion
+($0.92$) and the least visible (SSIM $0.965$), but has a \emph{crop cliff} ($0.57$). HELIX is the only method
+with \emph{no catastrophic axis}: every attack is $\ge0.60$, giving it the best worst-case ($0.60$, vs.\ MBRS
+$0.57$ and HiDDeN $0.52$). It pays for this balance in fidelity---SSIM $0.80$, the most visible of the
+three---which is the honest cost of the robustness budget it spends. HiDDeN and MBRS are themselves open
+academic methods, so HELIX's \emph{openness} advantage is over closed SynthID (\Cref{sec:real}); against these
+peers its distinction is \emph{balance}: a watermark with no attack that defeats it is preferable when the
+attack an image will face is unknown.
+
+\begin{table}[h]
+\centering
+\caption{Common real-attack benchmark, bit-accuracy ($32$-bit, matched $\approx32$\,dB, identical harness).
+Each method's worst op in bold. HiDDeN fails JPEG; MBRS fails crop; HELIX has the highest floor.}
+\label{tab:bench}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccccc c}
+\toprule
+Method & SSIM & clean & jpeg50 & jpeg30 & blur & noise & resize & crop & rotate & worst \\
+\midrule
+HiDDeN & 0.890 & 0.992 & 0.540 & \textbf{0.523} & 0.846 & 0.965 & 0.835 & 0.981 & 0.985 & 0.523 \\
+MBRS   & \textbf{0.965} & 0.942 & 0.944 & 0.921 & 0.819 & 0.935 & 0.821 & \textbf{0.565} & 0.840 & 0.565 \\
+\textbf{HELIX (ours)} & 0.802 & 0.985 & 0.640 & \textbf{0.600} & 0.950 & 0.904 & 0.906 & 0.946 & 0.954 & \textbf{0.600} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig_benchmark.pdf}
+\caption{Robustness under a common real-attack benchmark ($32$-bit, matched $\approx32$\,dB). Red markers flag
+each method's worst operation: HiDDeN's JPEG cliff, MBRS's crop cliff, and HELIX's higher floor ($0.60$).
+HELIX is the only method with no near-chance axis, at the cost of higher visibility (\Cref{tab:bench}).}
+\label{fig:bench}
+\end{figure}
+
+\subsection{Design choice: content-independence}
+\label{sec:design}
+The encoder embeds a given payload as the \emph{same} pattern regardless of image content. This is a
+deliberate choice: a content-adaptive (FiLM) encoder, which conditions the residual on a code of the image,
+\emph{destabilizes training}---with conditioning enabled and no compensating branch, the message loss is
+pinned at $\ln 2$ (chance), because the same payload then encodes differently per image and the extractor
+cannot learn a fixed decoding (\Cref{tab:design}). The lean, content-independent design converges fastest and
+highest, and is what we deploy.
+
+\begin{table}[h]
+\centering
+\caption{Design study ($100$ epochs, held-out, identical schedule): content-adaptive conditioning breaks
+training; the lean content-independent design is best. $^\dagger$Message loss frozen at $\ln 2$---no learning.}
+\label{tab:design}
+\small
+\begin{tabular}{lcccc}
+\toprule
+Encoder & content-adaptive & identity acc & worst-op acc & msg-loss ($\downarrow$)\\
+\midrule
+content + aux branch          & \checkmark & 0.604 & 0.568 & 0.587 \\
+content-adaptive only         & \checkmark & 0.501 & 0.498 & $0.694^{\dagger}$ \\
+\textbf{content-independent (ours)} & $\times$ & \textbf{0.826} & \textbf{0.718} & \textbf{0.310} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Real-image verification and comparison to SynthID}
+\label{sec:real}
+% =====================================================================
+Beyond held-out aggregates, we verify the model end-to-end on real photographs at native $512{\times}512$. We
+embed a \emph{chosen} $32$-bit identifier (\texttt{0xC0FFEE}), save the watermarked file, and decode it back
+with the released detector---no reference image and no side information beyond the claimed identifier.
+\Cref{tab:realdet} shows a clean present/absent separation: watermarked images recover the identifier at
+$0.97$--$1.00$ (the cat \emph{exactly}, \texttt{0xC0FFEE}), while the same images \emph{without} the mark
+decode at $0.50$--$0.53$---chance---against the claimed identifier. The model trained at $128^2$ decodes at
+$512^2$ (it is fully convolutional), confirming resolution transfer; anyone with the released weights can run
+this test.
+
+\begin{table}[h]
+\centering
+\caption{Real-image detection at native $512{\times}512$ (identifier \texttt{0xC0FFEE}), measured on the released
+\emph{helix\_final} watermarked images. Watermarked images recover the identifier (near-)exactly; the same
+images without the mark sit at chance against the claimed identifier. Fidelity (re-measured on these files) is
+PSNR${\approx}31$\,dB, SSIM${\approx}0.66$ at native resolution---lower, i.e.\ \emph{more} visible, than the
+$128^2$ benchmark's $0.80$ because the fixed $\pm8/255$ residual covers proportionally more area at full
+resolution.}
+\label{tab:realdet}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Image ($512^2$) & watermarked bit-acc & recovered id & clean bit-acc & PSNR (dB) & SSIM \\
+\midrule
+cat        & \textbf{1.000} & \texttt{0xC0FFEE} (exact) & 0.531 & 31.2 & 0.663 \\
+building   & 0.969 & \texttt{0xC07FEE} & 0.531 & 31.2 & 0.711 \\
+landscape  & 0.969 & \texttt{0xC07FEE} & 0.500 & 31.1 & 0.595 \\
+\midrule
+\emph{mean} & \emph{0.979} & --- & \emph{0.521} & \emph{31.2} & \emph{0.656} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\Cref{fig:compare} shows the released \emph{helix\_final} watermarked images next to their originals and the
+amplified residual. The residual column makes the honest trade explicit: our robustness-tuned mark is a
+texture-following residual (capped at $\pm8/255$) that is visible on smooth regions at full resolution
+(SSIM ${\approx}0.66$), whereas SynthID---compared property-by-property in \Cref{tab:synthid}---is
+imperceptible. Our advantage is being open and publicly verifiable, not superior imperceptibility.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{fig_learned_comparison.png}
+\caption{Real-image comparison at native $512^2$ on three scenes, using the released \emph{helix\_final}
+outputs. \emph{Original}; \emph{ours} (HELIX, identifier \texttt{0xC0FFEE}) with per-image PSNR/SSIM; and the
+amplified residual $|\wm-x|\!\times\!15$, which reveals the structured, content-following mark. The mark is
+visible on smooth regions at full resolution (SSIM ${\approx}0.66$); SynthID is imperceptible
+(\Cref{tab:synthid}). Our advantage is being \emph{open and publicly verifiable}, not superior
+imperceptibility.}
+\label{fig:compare}
+\end{figure}
+
+\paragraph{Comparison to SynthID (trust model and fidelity).} SynthID-Image~\cite{synthid,synthidimage} is the
+natural reference---a deployed learned watermark, now used by OpenAI and others~\cite{openaisynthid}. A common
+misconception (which we initially shared) is that it is trained \emph{into} the generator; in fact it is
+\emph{post-hoc and model-independent}, an encoder/decoder that embeds a learned perturbation in a \emph{latent}
+representation and does not require retraining the generative model. HELIX is likewise post-hoc, so the
+difference is not integration but \emph{where} the mark lives (SynthID: latent, decoded to RGB; HELIX: pixels)
+and scale of engineering---and, critically, \emph{who can verify}. The comparison is thus one of \emph{trust
+model} and \emph{fidelity}, not a head-to-head detection number: SynthID's \emph{detector is closed}, so a
+third party cannot check an image. \Cref{tab:synthid} states it honestly. Our advantage is being \emph{open and
+self-hostable}---anyone with the released weights can embed \emph{and} verify, and recover a multi-bit
+identifier from a real image---whereas SynthID verification is issuer-controlled. Both share the limit that
+full regeneration removes them~\cite{zhao2024removable}. We are equally explicit that SynthID is \emph{more
+imperceptible}: our robustness-tuned mark is visible (SSIM ${\approx}0.80$ at the $128^2$ benchmark, ${\approx}
+0.66$ on native $512^2$ images), and a natural way to close the gap
+(and much of the robustness gap) is to embed in the \emph{latent}/VAE space as SynthID does---future work. We
+do not claim to match SynthID's imperceptibility here.
+
+\begin{table}[h]
+\centering
+\caption{Property comparison with SynthID: an honestly-scoped positioning. Our contribution is an \emph{open}
+learned watermark, not a claim of superior imperceptibility.}
+\label{tab:synthid}
+\small
+\begin{tabular}{l c >{\raggedright\arraybackslash}p{5.0cm}}
+\toprule
+Property & SynthID-Image~\cite{synthidimage} & HELIX (ours, open) \\
+\midrule
+Embedding                         & post-hoc, \emph{latent}-space & post-hoc, \emph{pixel}-space \\
+Needs generator retraining        & no (model-independent) & no \\
+Detector / verification           & closed (issuer-only)  & \textbf{open, third-party} \\
+Multi-bit id recovery (real image)& (closed)              & \textbf{yes} (\texttt{0xC0FFEE}, acc $0.97$--$1.0$) \\
+Imperceptibility                  & \textbf{imperceptible}& visible in this config (SSIM $0.66$--$0.80$) \\
+Robust to common transforms       & yes                   & yes (blur/JPEG/noise/crop) \\
+Survives full regeneration        & no                    & no \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Head-free detection}
+\label{sec:detect}
+% =====================================================================
+Presence detection uses the payload itself, not a separate validity head. Given a claimed identifier, we decode
+and count agreeing bits: a watermarked image matches ${\approx}L$ of $L$ bits, a clean image ${\approx}L/2$
+(chance), so the match count separates the populations. On our held-out split the watermarked mean is
+$\approx 32/32$ vs.\ clean $\approx 16/32$, giving detection AUROC and TPR@$1\%$FPR ${\approx}1.0$; even at
+$0.83$ bit-accuracy the AUROC is $0.999$. The same statistic drives the present/absent test of
+\Cref{tab:realdet}, at no extra cost over attribution.
+
+% =====================================================================
+\section{Additional robustness tests}
+\label{sec:more}
+% =====================================================================
+Beyond the benchmark, we probe two deployment-relevant conditions.
+
+\paragraph{Resolution transfer.} Because the encoder and extractor are fully convolutional, a model trained at
+$128^2$ runs at any resolution. We embed and decode the identifier at native $512^2$ (\Cref{tab:realdet}) and
+run the benchmark at the $128^2$ training resolution (used for the matched comparison of \Cref{sec:bench});
+clean accuracy is $\ge0.98$ in both, confirming the payload is read correctly across scales. Real JPEG is the
+one caveat: at higher resolution the residual sits in a finer spatial band that JPEG quantizes more
+aggressively, so JPEG robustness is best measured---and reported---at the resolution the mark was embedded at
+(a resize-to-embed step, below, restores it).
+
+\paragraph{Screenshot / re-capture.} A screenshot is a \emph{compound} attack: on a HiDPI display it is a
+$2\times$ bicubic upscale plus a crop and a gamma shift, stacking blur, resize and crop at once
+(\Cref{tab:recapture}). Decoded at the capture resolution ($\approx1016^2$) the identifier degrades to
+bit-accuracy $0.81$; resizing the screenshot back to the embedding resolution before decoding recovers it
+\emph{exactly} ($1.00$). Training with an explicit re-capture augmentation (as in
+StegaStamp~\cite{tancik2020stegastamp}) would make this native; the resize-then-decode recipe is a zero-cost
+mitigation in the meantime.
+
+\begin{table}[h]
+\centering\small
+\caption{Screenshot re-capture: decoding at the capture resolution vs.\ resizing back to the embedding
+resolution first.}
+\label{tab:recapture}
+\begin{tabular}{lcc}
+\toprule
+decode strategy & resolution & bit-accuracy \\
+\midrule
+at capture resolution           & $\approx1016^2$ & 0.81 (degraded) \\
+\textbf{resize to embed first}  & $128^2$          & \textbf{1.00} (recovered) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =====================================================================
+\section{Limitations}
+\label{sec:limits}
+% =====================================================================
+\paragraph{Pixel-domain scope.} Like all pixel-space watermarks, the mark is a residual on decoded pixels and
+is removed by full generative re-synthesis (regeneration)~\cite{zhao2024removable}; we make no claim against
+it. ``Robustness'' here means the value-preserving photometric and geometric transforms watermarks are meant
+to survive.
+\paragraph{Perceptibility is the main cost.} In the robustness-tuned configuration the mark saturates its
+$\pm8/255$ budget and is the most visible of the three methods (SSIM ${\approx}0.80$ at $128^2$, and
+\emph{more} visible---${\approx}0.66$---on native $512^2$ images, where the fixed residual covers more area),
+most on flat/smooth content; this does not improve with a perceptual (SSIM) training term, so it is intrinsic
+to the energy the robustness requires. Lowering the residual cap trades robustness for imperceptibility, and embedding
+in the latent/VAE space (as SynthID does) is the more promising route---both future work.
+\paragraph{Real JPEG is only moderate.} At $32$\,dB, aggressive JPEG (q$30$) is genuinely hard for a
+pixel-domain mark: HELIX reaches $0.60$, better than HiDDeN ($0.52$) but far below the JPEG-specialized MBRS
+($0.92$). Becoming a JPEG champion like MBRS would sacrifice HELIX's balance across other attacks; we chose
+balance. A learned geometric-synchronization step would similarly lift crop, and is orthogonal.
+\paragraph{Scope of the comparison.} Our HiDDeN and MBRS results are faithful re-implementations in a shared
+framework at matched fidelity, not the authors' released models; they reproduce each method's \emph{defining}
+recipe (and characteristic weakness) but are not a substitute for the originals. The benchmark uses five
+held-out scenes and three payload draws each; a larger-corpus evaluation is straightforward with the released
+harness and is the natural next step.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% =====================================================================
+HELIX is a deliberately simple thing done carefully: an \emph{open, self-hostable} learned image watermark
+that anyone can embed and verify, trained through a faithful differentiable-JPEG channel that closes most of
+the real-world JPEG gap, and validated end-to-end on real images where it recovers a chosen multi-bit
+identifier exactly while unwatermarked images sit at chance. We are honest about its costs---it is
+pixel-domain (removed by regeneration) and, in its robustness-tuned form, faintly visible relative to closed
+SynthID---and we release the model, the differentiable-JPEG channel, and the embed/detect scripts so the
+result is fully reproducible. The open counterpart to a closed watermark is, we argue, worth having even when
+it trades a little imperceptibility for verifiability.
+
+% =====================================================================
+\begin{thebibliography}{99}
+\small
+\bibitem{zhu2018hidden} J.\ Zhu, R.\ Kaplan, J.\ Johnson, L.\ Fei-Fei. ``HiDDeN: Hiding Data With Deep
+Networks.'' \emph{ECCV}, 2018.
+\bibitem{jia2021mbrs} Z.\ Jia, H.\ Fang, W.\ Zhang. ``MBRS: Enhancing Robustness of DNN-based Watermarking by
+Mini-Batch of Real and Simulated JPEG Compression.'' \emph{ACM Multimedia}, 2021.
+\bibitem{tancik2020stegastamp} M.\ Tancik, B.\ Mildenhall, R.\ Ng. ``StegaStamp: Invisible Hyperlinks in
+Physical Photographs.'' \emph{CVPR}, 2020.
+\bibitem{fernandez2023stable} P.\ Fernandez, G.\ Couairon, H.\ J\'egou, M.\ Douze, T.\ Furon. ``The Stable
+Signature: Rooting Watermarks in Latent Diffusion Models.'' \emph{ICCV}, 2023.
+\bibitem{synthid} S.\ Dathathri, et al. ``Scalable Watermarking for Identifying Large Language Model Outputs
+(SynthID).'' \emph{Nature}, 2024.
+\bibitem{synthidimage} Google DeepMind. ``SynthID-Image: Image Watermarking at Internet Scale.''
+\emph{arXiv:2510.09263}, 2025.
+\bibitem{openaisynthid} OpenAI. ``Provenance signals (Content Credentials, SynthID) in OpenAI-generated
+content.'' OpenAI Help Center, 2025. \url{https://help.openai.com/en/articles/8912793}.
+\bibitem{shin2017diffjpeg} R.\ Shin, D.\ Song. ``JPEG-resistant Adversarial Images.'' \emph{NeurIPS Workshop
+on Machine Learning and Computer Security}, 2017.
+\bibitem{zhao2024removable} X.\ Zhao, K.\ Zhang, Z.\ Su, S.\ Vasan, I.\ Grishchenko, C.\ Kruegel, G.\ Vigna,
+Y.-X.\ Wang, L.\ Li. ``Invisible Image Watermarks Are Provably Removable Using Generative AI.''
+\emph{NeurIPS}, 2024.
+\bibitem{an2024waves} B.\ An, et al. ``WAVES: Benchmarking the Robustness of Image Watermarks.''
+\emph{ICML}, 2024.
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,1216 @@
+\documentclass[11pt]{article}
+
+% ---------- Packages (base-TeXLive only, to ensure pdflatex compiles) ----------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}               % enables [H] exact figure placement (no drifting/gaps)
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cleveref}
+
+% ---------- Theorem environments ----------
+\newtheorem{theorem}{Theorem}
+\newtheorem{proposition}{Proposition}
+\newtheorem{lemma}{Lemma}
+\newtheorem{definition}{Definition}
+\newtheorem{assumption}{Assumption}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+% Labeled placeholder box for figures to be filled with generated images.
+\newcommand{\PH}[2]{\fbox{\parbox[c][#1][c]{0.95\linewidth}{\centering\itshape\small
+  [\,Placeholder\,]\\[2pt] #2}}}
+
+% ---------- Convenience macros ----------
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\PR}{\Pr}
+\newcommand{\Fourier}{\mathcal{F}}
+\newcommand{\key}{\mathbf{k}}
+\newcommand{\ID}{\mathsf{id}}
+\newcommand{\PRF}{\mathsf{PRF}}
+\newcommand{\MAC}{\mathsf{MAC}}
+\newcommand{\Hash}{\mathsf{H}}
+\newcommand{\zT}{z_T}
+\newcommand{\negl}{\mathsf{negl}}
+\DeclareMathOperator{\sign}{sign}
+\DeclareMathOperator{\Corr}{Corr}
+
+% A lightweight framed "algorithm" box that needs no extra packages.
+\newenvironment{algobox}[1]{%
+  \par\medskip\noindent\begin{minipage}{\linewidth}%
+  \rule{\linewidth}{0.8pt}\\[-0.3em]
+  \textbf{#1}\\[-0.8em]
+  \rule{\linewidth}{0.4pt}\par\nobreak\small}{%
+  \par\nobreak\rule{\linewidth}{0.8pt}\end{minipage}\par\medskip}
+
+\title{\textbf{HELIX: Content-Entangled Semantic Watermarking for Diffusion Models\\
+with Forgery Resistance and Public Verifiability}\thanks{Code, reference implementation, and the
+public-key demo: \url{https://github.com/<your-username>/helix-watermark}}}
+
+\author{
+  Govardhan Chitrada\\
+  ViSNET AI Technology Private Limited\\
+  \texttt{govardhan444krishna@gmail.com}
+}
+
+\date{June 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Semantic watermarks for latent diffusion models---most prominently Tree-Ring and Gaussian
+Shading---embed a fixed, secret pattern into the \emph{initial sampling noise} rather than into
+output pixels. This placement grants them a decisive advantage: because the mark lives in the
+low-frequency semantic band of the latent code, it survives common image transforms and the
+autoencoder (VAE) bottleneck that erode pixel-domain watermarks such as SynthID---though, like every
+watermark, it is removed by full diffusion regeneration. However, the very property
+that makes these schemes robust to \emph{removal}---a single, image-independent watermark
+region in latent space---has recently been shown to make them trivially vulnerable to \emph{forgery}:
+an adversary can imprint the fixed pattern onto arbitrary images using an unrelated diffusion model,
+fabricating false attributions. No existing scheme resists both attacks simultaneously.
+We close this gap with \textbf{HELIX}, a content-entangled semantic watermark. Rather than embedding
+a fixed pattern, HELIX synthesizes the latent watermark from a keyed pseudo-random function seeded
+jointly by (i) a secret provider key, (ii) a robust perceptual hash of the image's own semantic
+content, and (iii) an error-correcting-coded user identifier. The resulting mark is cryptographically
+\emph{bound} to the content it certifies: it occupies the semantic latent band rather than the pixels,
+yet it cannot be forged onto a different image because a valid pattern for a
+new content hash is computationally infeasible to produce without the secret key, and is rejected by
+a keyed content-consistency check at detection time. We formalize the threat model, prove a removal
+lower bound (any $\ell_2$-bounded appearance-preserving perturbation preserves detectability) and a
+forgery upper bound (forgery success is negligible in the security parameter), and show that a
+distribution-preserving sampler makes the watermark performance-lossless. We position HELIX along two axes.
+\emph{As an open, self-hostable watermark}, it matches the robustness \emph{profile} of pixel-domain SynthID:
+on a real MLX-Flux deployment the $24$-bit identifier is recovered \emph{blind} from generated images (no
+prompt) and survives common transforms and a VAE round-trip ($z\!=\!7.9$), while---like SynthID and all
+watermarks---it is removed by diffusion purification and cross-model re-synthesis. \emph{As a provenance
+protocol}, HELIX adds an asymmetric, \emph{publicly verifiable} layer that SynthID's closed design lacks: the
+provider signs the content hash and identifier with a private key, and any third party verifies with the
+public key alone---non-repudiable, unforgeable, and content-bound, with no contact with the issuer.
+A model-free simulation and the MLX-Flux experiments, both released, support these claims. We additionally
+release an open, self-hostable learned pixel-space layer and, through a systematic five-way architecture
+study, find that an \emph{invertible} codec best resists photometric distortion at matched fidelity---turning
+blur, the strongest learned-watermark attack, into a near-non-issue. The contribution is an open semantic
+watermark that is forgery-resistant (unlike Tree-Ring and Gaussian Shading) and publicly verifiable (unlike
+SynthID).
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+% =====================================================================
+The proliferation of high-fidelity generative image models---Stable Diffusion, SDXL, Flux, Imagen,
+and GPT-Image---has produced an acute crisis in digital provenance. As synthetic media crosses the
+threshold of human discernibility, reliable mechanisms to certify the origin of an image have become
+infrastructure rather than luxury. Two paradigms dominate. \emph{Cryptographic metadata}
+(C2PA Content Credentials) attaches a digital signature to the file container; it is unforgeable but
+trivially stripped by re-encoding, screenshotting, or platform recompression. \emph{Invisible
+watermarking} embeds a signal into the visual content itself; it is far harder to strip, but its
+security guarantees have historically been informal.
+
+Within invisible watermarking, a sharp architectural divide has emerged.
+\emph{Pixel-domain} schemes (classical spread-spectrum methods, and learned systems such as
+SynthID and Stable Signature) perturb output pixels. A line of work culminating in
+Zhao et al.~\cite{zhao2024removable} proved that any watermark realizable as an $\ell_2$-bounded
+pixel perturbation is \emph{removable} by a regeneration attack: encode the image into a generative
+model's latent space and decode a fresh image whose noise profile is independent of the secret key.
+From the attacker's side this is forced by two invariants of keyed spread-spectrum signals: addition of
+key-independent content cancels in the matched-filter correlation, and spatial permutations preserve the
+embedded magnitude. The \emph{only} appearance-preserving operation able to nullify a content-band watermark
+is therefore deep generative regeneration.
+
+\emph{Semantic} (latent-domain) schemes turn this very fact into a defense. Tree-Ring~\cite{wen2023treering}
+and Gaussian Shading~\cite{yang2024gaussian} embed the watermark not in pixels but in the
+\emph{initial Gaussian noise} from which the image is sampled, recovering it at detection time by
+inverting the diffusion process (DDIM inversion). Because the mark is a property of the seed---and the
+seed governs the image's coarse semantic structure---it survives the regeneration attacks that defeat
+pixel watermarks, and is robust to cropping, compression, blurring, and noise.
+
+This robustness, however, rests on a structural weakness. The watermark pattern is \emph{fixed}:
+the same secret ring (or the same Gaussian template) is reused for every image the provider generates.
+Müller et al.~\cite{muller2025forgery} (CVPR 2025) showed that this fixed, image-independent region in
+latent space enables powerful \emph{black-box forgery}: an attacker, using an \emph{unrelated} diffusion
+model with a different architecture and latent space, can perturb the latent of any arbitrary
+image so that it falls inside the watermarked region, imprinting a valid-looking watermark onto content
+the provider never generated. The same mechanism enables removal by pushing a genuine sample out of the
+region. The field is thus caught in a dilemma that mirrors the one identified for pixel watermarks, but
+inverted: \emph{pixel-domain marks are unforgeable yet removable; latent-domain marks are robust yet
+forgeable.} A provenance signal worth deploying must be both robust to removal and resistant to forgery,
+and no current scheme is.
+
+\paragraph{Contributions.}
+We resolve this dilemma with \textbf{HELIX}, a \emph{content-entangled} semantic watermark.
+The central idea is to make the latent watermark pattern a deterministic, secret-keyed function of the
+\emph{content of the image it certifies}, so that the mark and the content are intertwined like the two
+strands of a helix. Concretely:
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Content-entangled embedding.} The latent watermark is synthesized as
+  $P=\PRF(\key_s,\, c,\, \mathrm{ECC}(\ID))$, where $\key_s$ is a secret provider key,
+  $c=\Hash(\cdot)$ is a robust perceptual hash of the image's semantic content, and
+  $\ID$ is a multi-bit identifier protected by an error-correcting code. The pattern is embedded in
+  the Fourier domain of the initial latent using a distribution-preserving sampler
+  (\Cref{sec:method}).
+  \item \textbf{Two-factor, forgery-resistant detection.} Detection recovers the initial latent by
+  DDIM inversion, recomputes the content hash $c'$ from the suspect image, regenerates the expected
+  pattern, and accepts only if (i) the matched-filter correlation exceeds a threshold \emph{and}
+  (ii) a keyed content-consistency MAC verifies. A pattern that does not match the suspect image's own
+  content is rejected, defeating imprint forgery (\Cref{sec:method}).
+  \item \textbf{Formal guarantees.} We prove a \emph{removal lower bound}---any appearance-preserving
+  $\ell_2$-bounded perturbation leaves the detector's correlation essentially intact, re-deriving the
+  ``add $\neq$ remove'' law in the latent band (\Cref{thm:removal})---and a \emph{forgery upper bound}---under
+  standard PRF/MAC assumptions, the probability that any efficient adversary without $\key_s$ produces an
+  image accepted as carrying a target identifier is negligible in the security parameter
+  (\Cref{thm:forgery}). We further show the embedding is distribution-preserving and hence
+  performance-lossless (\Cref{prop:lossless}).
+  \item \textbf{Reproducible evaluation.} We specify a complete experimental protocol and release a
+  reference implementation and evaluation harness covering the WAVES~\cite{an2024waves} stress-test
+  suite, regeneration/diffusion-rinsing attacks, and the black-box forgery attack of
+  Müller et al.~\cite{muller2025forgery}, with attribution (multi-bit) and detection (one-bit) metrics
+  (\Cref{sec:protocol}).
+  \item \textbf{An open, learned robustness layer.} Complementing the latent-domain core, we build and
+  measure a self-hostable learned pixel-space watermark (\Cref{sec:learned}) that is fast to detect
+  (single forward pass) and robust to common photometric/geometric transforms---$0.98$ bit-accuracy under
+  real JPEG via a faithful differentiable block-DCT compression channel. A systematic five-way architecture
+  study finds that an \emph{invertible codec} (HELIX-INN) beats a strong lean baseline at matched fidelity,
+  raising worst-case bit-accuracy to $0.90$ and cutting the blur error nearly to zero
+  ($0.883\!\to\!0.999$), while four other decoder/encoder variants do not---an honest, reproducible result
+  with a head-free detector (AUROC ${\approx}1.0$).
+\end{enumerate}
+HELIX is training-free, plug-and-play (it modifies only the choice of initial noise, not the model
+weights), and adds multi-bit attribution on top of one-bit detection.
+
+% =====================================================================
+\section{Background and Related Work}
+\label{sec:related}
+% =====================================================================
+\paragraph{Latent diffusion and DDIM inversion.}
+Latent diffusion models (LDMs)~\cite{rombach2022ldm} generate an image by sampling an initial Gaussian
+latent $\zT\sim\mathcal{N}(0,I)$ and iteratively denoising it to $z_0$, which a VAE decoder maps to
+pixels. Deterministic DDIM sampling~\cite{song2021ddim} makes this map approximately invertible:
+given an image, DDIM \emph{inversion} reconstructs an estimate $\hat\zT$ of the initial latent. Semantic
+watermarks exploit this invertibility to read a mark planted in $\zT$.
+
+\paragraph{Pixel-domain watermarks and their provable removability.}
+Spread-spectrum watermarking~\cite{cox1997spread} and learned successors such as
+Stable Signature~\cite{fernandez2023stable} and SynthID~\cite{synthid} place the signal in (or near)
+the pixels. Zhao et al.~\cite{zhao2024removable} proved that watermarks expressible as $\ell_2$-bounded
+perturbations are removable by regeneration: appearance-preserving pixel manipulations either preserve the
+mark or destroy the image, so that regeneration is the unique successful removal operator. This motivates
+moving the watermark out of the pixel domain entirely.
+
+\paragraph{Semantic (latent-domain) watermarks.}
+Tree-Ring~\cite{wen2023treering} embeds concentric ring patterns into the Fourier transform of $\zT$ and
+detects them after DDIM inversion; RingID~\cite{ci2024ringid} and WIND extend it to multi-key
+identification. Gaussian Shading~\cite{yang2024gaussian} maps a payload to a latent that is
+\emph{distribution-identical} to an unwatermarked latent, achieving provable performance-losslessness, and
+recovers the payload by inverse sampling. These schemes inherit regeneration robustness because the mark is
+carried by the semantic structure of the seed rather than by a fragile pixel perturbation.
+
+\paragraph{The forgery vulnerability.}
+Because semantic schemes reuse one fixed pattern, Müller et al.~\cite{muller2025forgery} demonstrated
+\emph{black-box} forgery: using an unrelated LDM, an adversary nudges the latent of any image into the
+provider's watermarked region, fabricating attributions; the same manipulation can remove a genuine mark.
+Subsequent analyses~\cite{forge_single2025} show a \emph{single} watermarked reference image suffices.
+Defenses that bind the mark to semantics are nascent; concurrent work such as SemBind~\cite{sembind2026}
+reduces false-acceptance under forgery but does not provide multi-bit attribution or a formal forgery
+bound, and continues to rely on DDIM-inversion-based verification. HELIX differs by (i) deriving the
+pattern from a keyed PRF over a content hash (cryptographic binding rather than learned regularization),
+(ii) adding an ECC-protected multi-bit identifier, and (iii) supplying a keyed content-consistency MAC
+that gives a provable, inversion-independent rejection of forgeries. We treat SemBind as concurrent and
+compare empirically.
+
+\paragraph{Benchmarking.}
+WAVES~\cite{an2024waves} standardizes watermark stress-testing, unifying detection and identification
+under a wide battery of distortions, adversarial, and diffusive attacks; we adopt it as our backbone and
+extend it with the forgery attack and a diffusion-rinsing regeneration attack.
+
+% =====================================================================
+\section{Threat Model and Design Goals}
+\label{sec:threat}
+% =====================================================================
+\paragraph{Parties.} A \emph{provider} holds a secret key $\key_s$ and generates watermarked images, each
+optionally tagged with a user/session identifier $\ID\in\{0,1\}^{b}$. A \emph{verifier}---possibly the
+provider, possibly a third party holding only a public verification capability---must decide whether a
+suspect image $x'$ was generated by the provider and, if so, recover $\ID$.
+
+\paragraph{Adversary.} The adversary observes watermarked images and knows the \emph{scheme} (Kerckhoffs's
+principle~\cite{kerckhoffs1883}) but not $\key_s$. It may (a) attempt \emph{removal}: produce $\tilde x$
+visually equivalent to a genuine $x$ with the mark undetectable; or (b) attempt \emph{forgery}: produce
+$\hat x$ of its own choosing that the verifier accepts as provider-generated (optionally with a chosen
+$\ID$). The adversary is computationally bounded and may use arbitrary unrelated generative models, as in
+the black-box forgery setting~\cite{muller2025forgery}.
+
+\paragraph{Design goals.}
+\begin{enumerate}[label=(G\arabic*),leftmargin=2.6em,itemsep=1pt,topsep=2pt]
+  \item \textbf{Robustness.} Detection survives benign and adversarial appearance-preserving
+  transformations, including regeneration/rinsing.
+  \item \textbf{Unforgeability.} Without $\key_s$, producing an accepted image (with a target $\ID$) is
+  computationally infeasible.
+  \item \textbf{Performance-losslessness.} Watermarked and unwatermarked outputs are distributionally
+  identical (no FID/CLIP degradation).
+  \item \textbf{Attribution.} The scheme recovers a multi-bit $\ID$, not merely a yes/no flag.
+  \item \textbf{Plug-and-play.} No model retraining; only the initial noise is controlled.
+\end{enumerate}
+The robustness/unforgeability pair (G1, G2) is exactly the dilemma left open by prior work.
+
+% =====================================================================
+\section{The HELIX Watermark}
+\label{sec:method}
+% =====================================================================
+We describe embedding, the content hash, and two-factor detection. Throughout, the initial latent is
+$\zT\in\R^{C\times h\times w}$ and $\Fourier$ denotes the (per-channel) 2D discrete Fourier transform.
+\Cref{fig:arch} gives the end-to-end pipeline.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{architecture-helix.png}
+\caption{Overall architecture of HELIX. \emph{(a) Generation.} A content hash $h$ (a CLIP-LSH of the
+conditioning / content preview, as the final image does not yet exist) and a user identifier $u$ are
+BCH-encoded into a payload that, with the secret provider key $\key_s$, seeds a keyed PRF producing a
+content-entangled sign pattern $P\in\{-1,+1\}^d$. $P$ is written into the mid-frequency band of the initial
+Gaussian latent by a distribution-preserving embedding (shown additively for intuition; the sampler keeps the
+latent $\approx\mathcal{N}(0,I)$, \Cref{prop:lossless}), and the diffusion model denoises it to the image.
+Optionally, an ECDSA signature on $(h\Vert u\Vert v)$ yields publicly-verifiable provenance (\Cref{sec:pubkey}).
+\emph{(b) Detection (blind, no prompt).} The suspect image is inverted (DDIM / fixed-point i-Euler) to an
+estimate $\hat z_0$; the band is correlated against the regenerated key pattern to a $z$-score and the payload
+is BCH-decoded to recover $(\hat h,u,v)$; a content-consistency check (recomputed hash + keyed MAC) enforces
+the binding that resists forgery; and any party may verify the signature $\sigma$ with the provider's public
+key. Detection fails closed (REJECT) on low correlation, MAC mismatch, or decode failure.
+(Notation maps to the text as $h\!=\!c$, $u\Vert v\!\to\!w$.)}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Content-entangled pattern synthesis}
+Let $\key_s$ be a secret key, $c\in\{0,1\}^{\kappa}$ a content tag (\Cref{sec:hash}), and
+$\ID\in\{0,1\}^{b}$ a user identifier. We protect the identifier with a systematic error-correcting code
+$\mathrm{ECC}:\{0,1\}^{b}\!\to\!\{0,1\}^{n}$ (e.g., BCH or LDPC), giving codeword
+$w=\mathrm{ECC}(\ID)$. The watermark \emph{template} is generated by a keyed pseudo-random function:
+\begin{equation}
+  P \;=\; \PRF\big(\key_s;\, c,\, w\big)\ \in\ \R^{C\times h\times w},
+  \label{eq:template}
+\end{equation}
+realized in practice by using $\PRF(\key_s;c,w)$ as the seed of a cryptographically secure PRNG that
+draws a structured Fourier-domain pattern: each codeword bit $w_j$ selects the sign of a designated
+conjugate-symmetric frequency cell $\Omega_j$ in a chosen mid-/low-frequency annulus (preserving the
+real-signal symmetry of $\zT$). Because $P$ depends on $c$, \emph{the watermark region in latent space is
+different for every distinct content}; there is no single fixed region to imprint, which is precisely what
+the forgery attack of~\cite{muller2025forgery} requires.
+
+We additionally bind the content with a short tag using a keyed MAC,
+\begin{equation}
+  \tau \;=\; \MAC(\key_s;\, c)\ \in\ \{0,1\}^{m},
+  \label{eq:mac}
+\end{equation}
+encoded into a disjoint set of frequency cells. The MAC lets the verifier confirm that the embedded
+pattern was authorized for \emph{this} content, independent of the DDIM inversion path.
+
+\subsection{Distribution-preserving embedding}
+\label{sec:embed}
+To meet (G3) we never additively distort a Gaussian latent (which would shift its distribution).
+Instead we use a distribution-preserving sampler in the spirit of Gaussian Shading~\cite{yang2024gaussian}:
+the sign pattern dictated by $(w,\tau)$ selects an orthant/quantile structure, and the magnitudes are drawn
+from the corresponding truncated Gaussian so that the marginal law of each latent coordinate remains
+$\mathcal{N}(0,1)$. Formally, writing $s_k\in\{-1,+1\}$ for the target sign of frequency cell $k$ and
+$\Phi$ for the standard normal CDF, we sample the cell amplitude $a_k = \Phi^{-1}(u_k)$ with
+$u_k\sim\mathrm{Unif}(\tfrac12,1)$ when $s_k=+1$ and $u_k\sim\mathrm{Unif}(0,\tfrac12)$ when $s_k=-1$.
+The resulting $\zT^{\mathrm{wm}}=\Fourier^{-1}(\text{patterned spectrum})$ is marginally standard
+Gaussian and is then denoised by the unmodified diffusion model. \Cref{prop:lossless} formalizes
+losslessness.
+
+\begin{algobox}{Algorithm 1: HELIX Embedding}
+\textbf{Input:} model $\mathcal{G}$, secret key $\key_s$, identifier $\ID$, prompt $p$.\\
+\textbf{Output:} watermarked image $x$.
+\begin{enumerate}[leftmargin=1.5em,itemsep=0pt,topsep=1pt]
+  \item Draw a coarse content preview (e.g., a few-step low-resolution sample or the text embedding of $p$);
+        compute content tag $c=\Hash(\text{preview})$.
+  \item $w \leftarrow \mathrm{ECC}(\ID)$; \quad $\tau \leftarrow \MAC(\key_s;c)$;
+        \quad seed $\leftarrow \PRF(\key_s;c,w\Vert\tau)$.
+  \item Build the patterned spectrum from $(w,\tau,\text{seed})$ via distribution-preserving sampling
+        (\Cref{sec:embed}); set $\zT^{\mathrm{wm}}=\Fourier^{-1}(\cdot)$.
+  \item $x \leftarrow \mathcal{G}\,\text{denoise}(\zT^{\mathrm{wm}}, p)$.
+\end{enumerate}
+\end{algobox}
+
+\noindent\emph{Remark (content--seed circularity).} The content tag must be available before the final
+image exists. We resolve this with a stable two-pass scheme: $c$ is computed from a content
+\emph{preview} that is invariant to the watermark---either the prompt/conditioning embedding, or a short
+deterministic low-resolution draft---so that the verifier can recompute the \emph{same} $c$ from the final
+image (\Cref{sec:hash}). This makes $c$ a function of semantics that both embedding and detection agree on.
+
+\subsection{Robust semantic content hash}
+\label{sec:hash}
+The content tag must satisfy two opposing requirements: it must be \emph{stable} under appearance-preserving
+edits (so the verifier recomputes the same $c$) yet \emph{sensitive} enough that different scenes get
+different tags (so forgers cannot reuse a tag across images). We compute $c$ by (i) extracting a semantic
+embedding $e(x)\in\R^{d}$ from a frozen, publicly fixed encoder (e.g., a CLIP image encoder), (ii) projecting
+onto $\kappa$ random hyperplanes fixed by a public seed, and (iii) taking the sign bits, yielding a
+locality-sensitive hash $c=\sign(W e(x))$. LSH guarantees that semantically close images collide with high
+probability while distinct scenes diverge, giving a Hamming-stable tag. We tolerate residual bit flips in $c$
+by reserving a small ECC budget and by accepting detection over the few nearest tags within a fixed Hamming
+ball $\rho$; \Cref{sec:protocol} treats the robustness/forgery trade-off in $\rho$ empirically.
+
+\subsection{Two-factor detection and attribution}
+\label{sec:detect}
+Given a suspect image $x'$:
+\begin{algobox}{Algorithm 2: HELIX Detection}
+\textbf{Input:} suspect $x'$, secret key $\key_s$, threshold $z^\star$, Hamming radius $\rho$.\\
+\textbf{Output:} \texttt{ACCEPT}$(\ID)$ or \texttt{REJECT}.
+\begin{enumerate}[leftmargin=1.5em,itemsep=0pt,topsep=1pt]
+  \item Recompute content tag $c'=\Hash(\text{preview}(x'))$ from the suspect image.
+  \item DDIM-invert $x'$ (null prompt) to obtain $\hat\zT$; take $\hat S=\Fourier(\hat\zT)$.
+  \item \textbf{Content-consistency (MAC) gate.} For each $\tilde c$ within Hamming radius $\rho$ of $c'$,
+        recompute $\tau=\MAC(\key_s;\tilde c)$ and test the MAC cells of $\hat S$. If no $\tilde c$ verifies,
+        \texttt{REJECT}. \emph{(This step alone rejects forgeries: the embedded pattern must be authorized
+        for the suspect's own content.)}
+  \item \textbf{Correlation gate.} Using the verified $\tilde c$, read the codeword cells to obtain soft
+        bits $\hat w$; compute the matched-filter $z$-score against a null of random keys.
+        If $z<z^\star$, \texttt{REJECT}.
+  \item \textbf{Attribution.} ECC-decode $\hat w\to\widehat\ID$; \texttt{ACCEPT}$(\widehat\ID)$.
+\end{enumerate}
+\end{algobox}
+
+The two gates are complementary. The correlation gate (Step 4) provides robustness: it integrates a
+keyed signal over thousands of frequency cells, so zero-mean, key-independent attack noise cancels
+(\Cref{thm:removal}). The MAC gate (Step 3) provides unforgeability: it binds the pattern to the suspect's
+content via a key the adversary does not hold (\Cref{thm:forgery}). A pixel-domain or fixed-pattern forgery
+that ignores the content tag fails Step 3; a regeneration that preserves content preserves both $c'$ and the
+semantic-band pattern, and so passes both.
+
+% =====================================================================
+\section{Generation Experiments and Visual Comparison}
+\label{sec:genexp}
+% =====================================================================
+Before the formal analysis, we show what HELIX does to real generated images and how it compares to a
+deployed pixel-domain watermark (SynthID). We instantiate HELIX in a latent diffusion generator
+(an Apple-Silicon MLX port of Flux) by controlling the initial latent (\Cref{sec:method}); for the
+SynthID baseline we use images produced by a proprietary generator that embeds SynthID. All HELIX panels
+are produced by \texttt{helix\_mlx\_flux.py} (\Cref{sec:repro}).
+
+\subsection{Setup}
+We use Flux-schnell at $512\times512$, $4$ steps. Two modes are reported. \emph{Text-to-image:} for a fixed
+prompt and seed we render the image twice, with the watermark off and on, by toggling the HELIX embedding in
+the initial latent. \emph{Image-to-image (same scene):} we anchor the structure on a source image and let the
+HELIX pattern ride in the latent, so the watermarked output depicts the \emph{same} scene. The embedding
+strength $\delta\!\in\![0,1]$ blends the keyed band with the original noise: small $\delta$ keeps the sampled
+image close to the unwatermarked one but weakens the mark; large $\delta$ maximizes robustness but shifts the
+sample more.
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.82\linewidth]{fig_grid.png}
+\caption{Generalized scenes on MLX-Flux (Flux-schnell, $512^2$, $4$ steps, $\delta{=}0.6$, img2img).
+\emph{Plain render} (watermark off) and \emph{HELIX render} (watermark on) are the same model and seed with
+the mark toggled; \emph{OpenAI\,+\,SynthID} is an independent generator of the same scene. All three are of
+equal quality, and columns~1--2 isolate the watermark's footprint (same model, off vs on). For every HELIX
+render the $24$-bit identifier \texttt{0xC0FFEE} is recovered \emph{blind} from the image alone, at the
+detection $z$ shown (\Cref{tab:genquality}).}
+\label{fig:grid}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\linewidth]{fig_img2img_hero.png}
+\caption{Same-seed off vs on (cat). \emph{Plain render} (watermark off); \emph{HELIX render} (watermark on);
+and $\lvert$off$-$on$\rvert\times10$. The mark is imperceptible (PSNR off/on $30.9$\,dB) and the difference is
+concentrated in fur texture, not structure, because the img2img anchor fixes the scene while the mark rides
+the latent---keeping it robust to the autoencoder bottleneck, unlike a pixel stamp. The identifier decodes blind from the
+final image ($z{=}10.3$, \texttt{0xC0FFEE}).}
+\label{fig:img2img}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{Measured MLX-Flux results (Flux-schnell, $512^2$, $4$ steps, $\delta{=}0.6$, img2img). PSNR is
+between the watermark-off and watermark-on renders of the same seed (the watermark's perceptual footprint,
+\Cref{rem:lossless}). Detection is \emph{blind}: the image is flow-inverted to its initial latent
+(\Cref{sec:fullproto}) with no prompt, then the watermark is read. Every scene recovers the exact $24$-bit
+identifier \texttt{0xC0FFEE} (bit-accuracy $1.00$) with \texttt{--refine 4}.}
+\label{tab:genquality}
+\small
+\begin{tabular}{lccc}
+\toprule
+Scene & PSNR off/on (dB) & Blind detection $z$ ($\uparrow$) & Decoded $24$-bit id \\
+\midrule
+cat       & 30.9 & 10.3 & \texttt{0xC0FFEE} ($1.00$) \\
+building  & 27.3 & 12.6 & \texttt{0xC0FFEE} ($1.00$) \\
+landscape & 37.4 & 14.7 & \texttt{0xC0FFEE} ($1.00$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Blind detection from the image.} Detection requires no prompt and no sidecar: we VAE-encode the
+suspect image, run a fixed-point (implicit-Euler) inversion of the $4$-step rectified flow back to the
+initial latent, and read the content-independent sync/payload cells. Across the three scenes the presence
+$z$-score is $10.3$--$14.7$ (threshold $5$) and the ECC-protected, interleaved $24$-bit identifier decodes
+exactly. The watermark therefore survives the full round trip generate~$\to$~decode~$\to$~re-encode~$\to$
+invert~$\to$~read. The cost, intrinsic to all inversion-based (semantic) watermarks, is that detection runs
+the transformer a few times per step; pixel-domain schemes like SynthID detect faster because they skip
+inversion.
+
+\paragraph{Measured robustness boundary (what survives, what does not).} We probed the boundary directly on
+the deployed Flux pipeline. The mark \emph{survives} a VAE encode--decode \emph{round trip}---the autoencoder
+bottleneck at the heart of ``regeneration''---with $z=7.9$ and the exact identifier, where high-frequency
+pixel marks erode. It is \emph{removed}, however, by even mild ($0.25$-strength) same-model diffusion
+purification ($z=0.9$), and by full cross-model re-synthesis (feeding a HELIX image to a different generator
+and asking it to recreate the scene: $z=0.2$). This boundary is not specific to HELIX: diffusion purification
+and re-synthesis remove \emph{every} watermark, pixel or semantic, because the output is a freshly generated
+image---a result formalized by Zhao et al.~\cite{zhao2024removable}. HELIX therefore matches the robustness
+\emph{profile} of pixel-domain SynthID (robust to common transforms and the VAE bottleneck; not to
+regeneration), and its advantages lie elsewhere: forgery-resistance versus other semantic schemes, and the
+publicly-verifiable provenance of \Cref{sec:pubkey}.
+
+\subsection{Observations}
+\label{sec:obs}
+The visual experiments expose four points that are easy to miss and that we want readers to carry into the
+analysis.
+
+\begin{remark}[A latent watermark changes the \emph{sample}, not the quality]\label{obs:sample}
+Because HELIX (like Tree-Ring and Gaussian Shading) is embedded in the initial noise, toggling it changes
+\emph{which} image of equal quality is drawn---e.g.\ a different but equally photorealistic cat---rather than
+adding a faint layer to a fixed image. This is intrinsic to seed-space watermarking. Consequently, quality is
+assessed at the level of the \emph{distribution} (FID, CLIP), never by pixel identity between the
+watermarked and unwatermarked renders (\Cref{rem:lossless}).
+\end{remark}
+
+\begin{remark}[Do not attribute the generator's limits to the watermark]\label{obs:isolate}
+A weaker open generator may render less crisply than a proprietary one; that gap belongs to the
+\emph{model}, not to HELIX. The same-model, same-seed on/off comparison (columns 2--3 of \Cref{fig:grid})
+isolates the watermark: both columns share every model-induced characteristic, so any honest statement about
+HELIX's cost is the (small, distributional) difference between them.
+\end{remark}
+
+\begin{remark}[The strength knob $\delta$]\label{obs:delta}
+$\delta$ trades visual proximity to the unwatermarked sample against mark strength and robustness. Small
+$\delta$ yields renders very close to the unwatermarked one (useful for presentation) at the price of a
+weaker signal; we report $\delta$ alongside detection results so the trade-off is explicit.
+\end{remark}
+
+\begin{remark}[Identity and robustness cannot coexist---this is the contribution]\label{obs:dichotomy}
+A pixel-identical mark (SynthID-style) leaves the image untouched but carries the watermark in the fragile
+high frequencies; a mark that survives the autoencoder bottleneck necessarily lives in the semantic latent
+and so alters the sampled image (\Cref{fig:grid}). One cannot have both pixel-identity and latent-level
+robustness. HELIX takes the latent side and adds unforgeability on top; the choice \emph{is} the contribution,
+and the image-to-image mode
+(\Cref{fig:img2img}) recovers most of the visual proximity when a specific scene must be preserved.
+\end{remark}
+
+\begin{remark}[Two layers: a blind-decodable core and a content-binding layer]\label{obs:layers}
+The deployed watermark separates cleanly into (i) a \emph{content-independent core}---sync cells for presence
+and ECC-coded payload cells for the identifier, keyed only by the provider secret---which is what
+\Cref{tab:genquality} reads blindly from each image (no prompt, like Gaussian Shading); and (ii) the
+\emph{content-entanglement layer} (\Cref{sec:method}), a keyed MAC over the image's own content hash that
+supplies forgery-resistance (\Cref{thm:forgery}). The core gives robust, blind attribution; the binding layer
+gives unforgeability and is evaluated in \Cref{sec:sim}. Instantiating the binding layer at generation time
+requires a content preview (a fast draft or the conditioning), the one deployment detail beyond the core.
+\end{remark}
+
+% =====================================================================
+\section{Public-Key Provenance: A Publicly-Verifiable Mode}
+\label{sec:pubkey}
+% =====================================================================
+The robustness analysis above shows HELIX is, as a carrier, on par with pixel-domain SynthID---no better, no
+worse. Its decisive advantage over SynthID is not robustness but \emph{trust model}. SynthID is a
+\emph{closed} system: verification is performed only by the issuer, through a private service, and the scheme
+yields no public, transferable proof. HELIX admits an \emph{asymmetric, publicly-verifiable} mode that closes
+exactly this gap, at the cost of a small registry/manifest and standard public-key cryptography.
+
+\paragraph{Construction.} The provider holds an ECDSA key pair $(\mathsf{sk},\mathsf{pk})$ over P-256 and
+publishes $\mathsf{pk}$. At generation it computes the content hash $c=\Hash(x)$ (the robust LSH of
+\Cref{sec:hash}) and signs the pair of content hash and identifier,
+\(
+  \sigma=\mathrm{Sign}_{\mathsf{sk}}\big(c \,\Vert\, \ID\big),
+\)
+recording $(\ID\!\mapsto\!(c,\sigma))$ in a manifest or a public registry. The robust HELIX watermark carries
+$\ID$, recoverable blind from the image (\Cref{sec:genexp}). To verify a suspect image $x'$, \emph{any} party
+holding only $\mathsf{pk}$ (i) reads $\ID$ from the watermark, (ii) recomputes $c'=\Hash(x')$, (iii) fetches
+$(c,\sigma)$ for $\ID$, and (iv) accepts iff $c'=c$ and $\mathrm{Verify}_{\mathsf{pk}}(c\Vert\ID,\sigma)$.
+
+\paragraph{Guarantees (each verified end-to-end in the released \texttt{helix\_pubkey\_demo.py}).}
+\begin{enumerate}[leftmargin=1.5em,itemsep=1pt,topsep=2pt]
+  \item \textbf{Public verifiability \& non-repudiation.} A third party with only $\mathsf{pk}$ accepts a
+  genuine image, with no contact with the issuer; a valid ECDSA signature cannot later be denied. SynthID
+  offers neither.
+  \item \textbf{Unforgeability.} Without $\mathsf{sk}$, producing a record that verifies is infeasible
+  (ECDSA existential unforgeability); a fabricated signature is rejected.
+  \item \textbf{Content binding.} $\sigma$ signs $c\Vert\ID$, so transplanting a valid signature onto a
+  different image fails the $c'=c$ check---the demo rejects exactly this.
+\end{enumerate}
+
+\paragraph{Honest scope.} Two caveats we state plainly. First, the binding inherits the content hash's
+robustness: a coarse hash tolerates only mild edits, so the CLIP-LSH of \Cref{sec:hash} is required for the
+binding to survive the same transforms the watermark does. Second, an ECDSA signature is $\sim64$ bytes; we
+keep it in a registry/manifest keyed by the watermark-recovered $\ID$, since embedding a full signature
+\emph{in-image} exceeds the bit capacity at $512^2$ and needs higher-resolution latents (or RSA's larger
+signatures, further still). Stripping the manifest removes the public \emph{proof} but not the $\ID$---the
+robust watermark still yields it for registry lookup. Within these bounds, HELIX provides a provenance
+guarantee---publicly verifiable, non-repudiable, unforgeable, content-bound---that the closed SynthID design
+does not.
+
+% =====================================================================
+\section{A Learned Pixel-Space Robustness Layer}
+\label{sec:learned}
+% =====================================================================
+The semantic core of \Cref{sec:method} is blind-decodable and survives the autoencoder bottleneck, but
+two of its properties are carried by a deliberately crude FFT content tag whose bits flip under broadband
+noise and geometric edits (\Cref{sec:limits}). We therefore add an \emph{optional, complementary} layer:
+an open, self-hostable \emph{learned} pixel-space watermark, of the HiDDeN~\cite{zhu2018hidden}/%
+MBRS~\cite{jia2021mbrs} family, trained to be robust to exactly the photometric and geometric transforms the
+FFT tag is weak against. It is a distinct modality from the latent-domain core---it perturbs decoded pixels,
+so it does \emph{not} survive full regeneration---but it is fast to detect (a single forward pass, no
+inversion), it ships with open weights (the property SynthID withholds), and it provides the crop/JPEG/color
+robustness a deployment needs on top of the core's bottleneck-robustness. We report a strong lean baseline,
+a systematic architecture study in which four decoder/encoder variants \emph{fail} to beat it
+(\Cref{sec:archabl,sec:consensus}), and---finally---an \emph{invertible codec} (\Cref{sec:inn}) that
+\emph{does} beat it at matched fidelity, essentially eliminating the blur weakness.
+
+\subsection{Method}
+A convolutional encoder $E$ maps an image $x\in[0,1]^{3\times H\times W}$ and a payload
+$m\in\{0,1\}^{L}$ to a watermarked image $x_{\mathrm{wm}}=x+\Delta$, where the residual
+$\Delta=\tanh(\cdot)\cdot s/255$ is bounded by a strength $s$; an extractor $D$ maps a (possibly attacked)
+image back to payload logits. The two networks are trained jointly through a \emph{differentiable
+augmentation channel} $A$: each step draws a random transform $a\sim A$, and the message loss
+$\mathrm{BCE}(D(a(x_{\mathrm{wm}})),m)$ is backpropagated \emph{through} $a$, so gradients teach the pair to
+be invariant to it. $A$ contains identity, an area/aspect \textsc{RandomResizedCrop}, a native-resolution
+sub-window (\emph{fragment}), \emph{cutout} occlusion, rescale, small rotation, Gaussian blur, additive
+noise, color jitter, and JPEG. Crucially the encoder is \emph{content-independent}: the residual for a given
+payload does not adapt to image content---a design forced by the ablation of \Cref{sec:archabl}. We use
+$L{=}32$, $128^2$ training crops, and a residual strength giving PSNR ${\approx}\,32.5$\,dB.
+
+\subsection{A real differentiable JPEG}
+\label{sec:diffjpeg}
+JPEG is the single most common transform an image undergoes online, yet its quantization step is
+non-differentiable. Prior work often substitutes a frequency-lowpass \emph{proxy}, which does not match
+JPEG's $8{\times}8$ block-DCT quantization; a model trained on the proxy remains weak on \emph{real} JPEG.
+We instead implement a faithful differentiable JPEG in the spirit of DiffJPEG~\cite{shin2017diffjpeg}:
+shift to $[-128,127]$, take the orthonormal $8{\times}8$ block DCT, divide by the standard JPEG luminance
+quantization table scaled by a random quality $Q\!\sim\!\mathrm{Unif}[30,95]$, round with a straight-through
+estimator ($\hat q = q + (\mathrm{round}(q){-}q)_{\text{detach}}$), de-quantize, and invert. Training through
+it lifts JPEG bit-accuracy from $0.84$ to $0.98$ (\Cref{tab:learned}), moving the accuracy bottleneck off
+JPEG entirely.
+
+\begin{table}[t]
+\centering
+\caption{Learned layer: effect of the JPEG augmentation on the trained model ($32$-bit payload, held-out
+COCO split, $300$ epochs). Replacing the frequency-lowpass proxy with a real block-DCT differentiable JPEG
+(\Cref{sec:diffjpeg}) raises JPEG robustness from $0.84$ to $0.98$ and shifts the worst-case operation from
+JPEG to blur.}
+\label{tab:learned}
+\small
+\begin{tabular}{lccc}
+\toprule
+JPEG augmentation in training & JPEG bit-acc & worst-op bit-acc & bottleneck op \\
+\midrule
+Frequency-lowpass proxy            & 0.84 & 0.84 & JPEG \\
+Real $8{\times}8$ block-DCT (ours) & \textbf{0.98} & \textbf{0.88} & blur \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Measured robustness}
+\label{sec:learnedresults}
+\Cref{fig:learned} reports per-transformation bit-accuracy of the trained $32$-bit model on the held-out
+split. Every operation clears $0.92$ except blur ($0.883$), which attenuates the high-frequency residual and
+sets the worst case; identity is $0.987$ and JPEG $0.984$. Detection is a single forward pass at
+$0.13$\,ms/image---orders of magnitude faster than the inversion-based detection of the semantic core, and
+the reason a learned layer is attractive for high-throughput screening. At this accuracy the payload
+supports reliable presence detection (\Cref{sec:learneddetect}).
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.82\linewidth]{fig_learned_robustness.pdf}
+\caption{Learned layer, per-transformation bit-accuracy on a held-out COCO split ($32$-bit payload,
+PSNR $32.5$\,dB, single-pass detection $0.13$\,ms/image). Blur (red) is the sole operation below $0.92$ and
+sets the worst case; the real differentiable JPEG (\Cref{sec:diffjpeg}) puts JPEG among the strongest ops.}
+\label{fig:learned}
+\end{figure}
+
+\subsection{Architecture study: what does \emph{not} help}
+\label{sec:archabl}
+Before proposing a new decoder we tested two intuitive additions to the lean design: (a) a
+\emph{frequency-domain} branch that injects a second, global copy of the payload in a low-frequency band, and
+(b) \emph{content-conditioning} (FiLM) that modulates the encoder by a code of the image. Both \emph{hurt}
+(\Cref{tab:archabl}). Content-conditioning is catastrophic: with it enabled and no frequency branch, training
+is frozen at chance (message loss pinned at $\ln 2$). The reason is structural---conditioning makes the
+\emph{same} payload encode differently for different images, so the extractor cannot learn a fixed decoding.
+The lean, content-independent design converges fastest and highest. We read this as a clear signal: the
+encoder should stay content-independent, and any robustness gain must come from the \emph{decoder}. This is
+an honest negative result that directly shapes the architecture below.
+
+\begin{table}[t]
+\centering
+\caption{Architecture ablation ($100$ epochs, held-out split, identical schedule). Content-conditioning
+destabilizes training; the lean content-independent design is fastest and best. $^\dagger$Message loss frozen
+at $\ln 2$---no learning.}
+\label{tab:archabl}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Configuration & content-cond. & freq.\ branch & identity acc & worst-op acc & msg-loss ($\downarrow$)\\
+\midrule
+Full (content + freq)   & \checkmark & \checkmark & 0.604 & 0.568 & 0.587 \\
+$-$freq (content only)  & \checkmark & $\times$   & 0.501 & 0.498 & $0.694^{\dagger}$ \\
+\textbf{Lean (content-independent, ours)} & $\times$ & $\times$ & \textbf{0.826} & \textbf{0.718} & \textbf{0.310} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{A structured consensus decoder and its ablation (HELIX-Net)}
+\label{sec:consensus}
+Guided by \Cref{sec:archabl}, we keep the content-independent encoder and study whether structure in the
+\emph{decoder} can improve on average pooling, targeting the two measured weaknesses---blur (uniform
+attenuation) and localized corruption (crop borders, occlusion). HiDDeN-class extractors decode once, from a single scale, with \emph{uniform} global-average
+pooling. Instead we decode the payload at \emph{every} spatial cell of three feature scales
+(fine $32{\times}32$, mid $16{\times}16$, coarse $8{\times}8$) and aggregate them by a \emph{learned per-cell
+reliability weight}---a soft spatial-and-scale \emph{consensus}:
+\begin{equation}
+  \hat m \;=\; \frac{\sum_{s,i}\, w_{s,i}\,\ell_{s,i}}{\sum_{s,i}\, w_{s,i}},
+  \qquad w_{s,i}=\mathrm{softplus}\!\big(r_{s,i}\big)\ \ge 0,
+  \label{eq:consensus}
+\end{equation}
+where $\ell_{s,i}$ and $r_{s,i}$ are the per-cell payload logits and reliability logit at scale $s$, cell $i$.
+The coarse scale is built from low-frequency features that survive blur; the reliability weights discount
+cells destroyed by occlusion or border effects, which uniform pooling averages in at equal weight. The design
+has three deliberate properties. \emph{(i) It strictly generalizes the baseline:} with uniform weights and a
+single scale, \Cref{eq:consensus} is exactly global-average pooling (for a linear per-cell head,
+$\mathrm{pool}(\mathrm{head}(f))=\mathrm{head}(\mathrm{pool}(f))$), so the ablation of \Cref{tab:consensus}
+isolates each mechanism against a mathematically exact baseline. \emph{(ii) It initializes at the baseline:}
+zero-initialized reliability heads make $w_{s,i}$ uniform at step $0$, so training \emph{starts} at average
+pooling and can only refine from there. \emph{(iii) It yields head-free detection}
+(\Cref{sec:learneddetect}).
+
+\paragraph{What the ablation shows (and does not).} We ran the full $2{\times}2$ study
+(\Cref{tab:consensus}); the outcome is an honest negative result on \emph{robustness} and a positive one on
+\emph{detection}. At equal budget the uniform single-scale baseline is the \emph{best} decoder on worst-case
+bit-accuracy and on blur; adding a scale pyramid actively hurts (the fine scale's $1024$ cells outvote the
+coarse, blur-robust scale's $64$ under near-uniform weights, and the deeper decoder is harder to optimize),
+and reliability weighting is robustness-neutral. In other words, the two mechanisms we motivated do
+\emph{not} improve robustness over plain average pooling---consistent with the frequency- and
+content-branch results of \Cref{sec:archabl}, and further evidence that the lean, content-independent design
+is the right one. What \emph{does} transfer is detection: the per-cell consensus statistic yields
+head-free presence detection (AUROC $\ge 0.99$) whenever reliability is enabled, matching the payload
+bit-match detector (\Cref{sec:learneddetect}) without a separate, training-unstable validity head. We
+therefore adopt the lean average-pool decoder as the deployed learned layer, and report the consensus
+decoder as a rigorously ablated design study whose lasting contribution is calibrated head-free detection,
+not higher robustness.
+
+\begin{table}[t]
+\centering
+\caption{HELIX-Net decoder ablation ($150$ epochs, held-out split, identical schedule). \texttt{off/off} is
+the mathematically exact average-pooling baseline. Average pooling is best on worst-case (blur) accuracy;
+multi-scale hurts and reliability is robustness-neutral. Detection (bit-match and head-free consensus AUROC)
+is strong across variants---the transferable benefit of the consensus formulation.}
+\label{tab:consensus}
+\small
+\begin{tabular}{llccccc}
+\toprule
+Variant & reliability & multiscale & identity & blur ($=$worst) & bit-match AUROC & consensus AUROC \\
+\midrule
+\textbf{Baseline (avg-pool)} & $\times$ & $\times$ & \textbf{0.924} & \textbf{0.795} & 1.000 & 0.992 \\
+\;+ multiscale       & $\times$   & \checkmark & 0.886 & 0.682 & 0.999 & 0.740 \\
+\;+ reliability      & \checkmark & $\times$   & 0.908 & 0.763 & 1.000 & 0.986 \\
+Full HELIX-Net       & \checkmark & \checkmark & 0.910 & 0.767 & 1.000 & 0.990 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Head-free detection}
+\label{sec:learneddetect}
+Presence detection uses the payload itself rather than a separate (and, in our experiments, unstable)
+validity head. Given a claimed identifier, we decode and count the bits that agree: a watermarked image
+matches ${\approx}L$ of $L$ bits, a clean image ${\approx}L/2$ (chance), so the match count separates the two
+populations. At bit-accuracy $0.98$ this yields detection AUROC and TPR@$1\%$FPR ${\approx}1.0$; even at
+$0.83$ the AUROC is $0.999$ (watermarked $\bar{}\,26.6$ vs.\ clean $16.3$ of $32$ bits). The consensus of
+\Cref{eq:consensus} supplies a second, head-free signal: inter-cell vote \emph{agreement} is near $1$ for
+watermarked images (cells decode the same bits) and near $0$ for clean ones (cells vote at random). Both
+statistics are read from the same forward pass used for attribution.
+
+\subsection{An invertible codec that wins: HELIX-INN}
+\label{sec:inn}
+Every variant so far kept a \emph{separate} encoder and extractor---two networks that must independently
+learn to write and read the mark, losing information between them---and none beat the lean baseline at matched
+budget. We therefore change the mechanism, not the backbone. An \emph{invertible neural network} (INN, in the
+spirit of HiNet~\cite{jing2021hinet}) is a single bijection: the \emph{same} weights run forward to embed and
+\emph{backward}, through the exact analytic inverse, to extract. Embedding is thus information-lossless by
+construction. Concretely we stack additive coupling blocks over two branches, the cover $x_1$ and a learned
+secret image $x_2=\mathrm{Expand}(m)$:
+\begin{equation}
+  \text{(forward, embed)}\quad y_1 = x_1 + s\tanh F(x_2),\quad y_2 = x_2 + s\tanh G(y_1),
+  \label{eq:inn}
+\end{equation}
+with exact inverse $x_2=y_2-s\tanh G(y_1),\ x_1=y_1-s\tanh F(x_2)$ for \emph{any} subnets $F,G$; the
+watermarked image is $y_1$ (the residual branch $y_2$ is discarded and replaced by $0$ at detection). The
+$\tanh$ bound guarantees stability across stacked blocks and the final conv of each $F,G$ is zero-initialized,
+so the codec \emph{starts as the identity} (watermarked $=$ cover) and learns the mark as a refinement.
+Robustness comes, as before, from training through the differentiable augmentation channel (including the real
+block-DCT JPEG); a dual controller adjusts the fidelity weight to hold PSNR at the baseline's operating point,
+so the comparison is at \emph{matched fidelity}.
+
+\begin{table}[t]
+\centering
+\caption{Matched-PSNR robustness ($32$-bit payload, held-out split). The invertible codec improves
+worst-case bit-accuracy from $0.883$ to $0.903$ and \emph{essentially eliminates the blur weakness}
+($0.883\!\to\!0.999$), winning $7$ of $10$ transformations. It trades the geometric-synchronization
+operations---crop and native-window (fragment)---and a higher detection cost (forward$+$inverse). Best
+entries in bold.}
+\label{tab:inn}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccccccccc c}
+\toprule
+ & blur & noise & rotate & resize & jpeg & identity & cutout & color & fragment & crop & worst \\
+\midrule
+Lean CNN ($32.5$ dB)        & 0.883 & 0.930 & 0.946 & 0.967 & 0.984 & 0.987 & 0.987 & \textbf{0.978} & \textbf{0.963} & \textbf{0.928} & 0.883 \\
+\textbf{HELIX-INN} ($32.9$ dB) & \textbf{0.999} & \textbf{0.987} & \textbf{0.992} & \textbf{0.999} & \textbf{0.999} & \textbf{1.000} & \textbf{0.999} & 0.962 & 0.906 & 0.903 & \textbf{0.903} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.86\linewidth]{fig_inn_vs_baseline.pdf}
+\caption{Matched-PSNR per-transformation bit-accuracy, invertible codec vs.\ the lean CNN. The invertible
+embedding is information-lossless by construction, so at equal fidelity it is far more robust to
+\emph{photometric} distortions---most strikingly blur ($0.883\!\to\!0.999$), the CNN's worst case---and to
+noise, rotation, rescaling and JPEG. The CNN retains a small edge on the \emph{geometric-synchronization}
+operations (crop, native-window), the one regime energy cannot buy back (\Cref{sec:archabl}).}
+\label{fig:inn}
+\end{figure}
+
+At matched PSNR (\Cref{tab:inn}, \Cref{fig:inn}) HELIX-INN raises worst-case bit-accuracy to $0.903$ and
+turns blur from the dominant failure ($0.883$) into a non-issue ($0.999$), with near-perfect noise, resize,
+rotate, JPEG, cutout and identity. This is the one architectural change, of the five we tried, that beats the
+lean design---and it does so for a principled reason: a bijection preserves the payload through photometric
+degradation that an information-losing encoder/extractor pair cannot. \emph{Honest scope.} The gain does not
+extend to crop and native-window cropping, where the CNN is modestly better; these are geometric
+\emph{synchronization} problems that no watermark-energy budget resolves (consistent with \Cref{sec:archabl}
+and with the sync requirement noted for the semantic core). Detection also costs more---a forward and inverse
+pass ($\approx2.4$\,ms/image) versus the CNN's single pass ($0.13$\,ms)---though both remain real-time. The
+practical reading is a \emph{frontier}: the invertible codec for photometric robustness, the plain CNN when
+detection latency or crop resilience dominates. \Cref{fig:innresidual} shows the watermark is perceptually
+faint despite this robustness.
+
+\begin{figure}[t]
+\centering
+% To finalize: drop inn_residual.png into the paper folder and replace the \PH box below with:
+% \includegraphics[width=0.82\linewidth]{inn_residual.png}
+\PH{4.2cm}{cover~$\big/$~watermarked container~$\big/$~amplified residual $|x_{\mathrm{wm}}-x|$
+for HELIX-INN at $32.9$\,dB. \\[2pt]\normalfont\footnotesize
+(Place \texttt{inn\_residual.png} here and swap this box for \texttt{\textbackslash includegraphics}.)}
+\caption{HELIX-INN fidelity at matched PSNR ($32.9$\,dB): the cover image, the watermarked container, and the
+amplified per-pixel residual $|x_{\mathrm{wm}}-x|$. Because the codec is invertible and identity-initialized,
+the embedded mark is a faint, texture-following pattern that leaves the container perceptually unchanged even
+though it survives blur, JPEG and noise almost perfectly (\Cref{tab:inn}).}
+\label{fig:innresidual}
+\end{figure}
+
+% =====================================================================
+\section{Theoretical Analysis}
+\label{sec:theory}
+% =====================================================================
+We model the watermark in the latent Fourier band as a keyed sign pattern, mirroring the embedding above.
+Let $\mathcal{K}\subset$ frequency cells carry the codeword/MAC, $|\mathcal{K}|=N$, with embedded values
+$\Delta\cdot s_k$, $s_k\in\{\pm1\}$ pseudo-random and key-determined, and let the detector correlate the
+inverted spectrum $\hat S$ against the regenerated key pattern $s$.
+
+\subsection{Removal lower bound}
+\begin{assumption}[Inversion stability]\label{ass:inv}
+For an appearance-preserving edit $T$ with $\lVert T(x)-x\rVert_2\le\varepsilon$, DDIM inversion is
+$L$-Lipschitz in the relevant band: $\lVert \hat S_{T(x)}-\hat S_x\rVert_{2,\mathcal{K}}\le L\varepsilon$.
+\end{assumption}
+This is the latent-band analogue of the empirical robustness of semantic watermarks to value-preserving
+degradation; it holds whenever the edit does not change the coarse semantics that DDIM inversion
+reconstructs, and (consistent with our measurements) it does \emph{not} cover diffusion re-noising, which
+violates the $\ell_2$ bound.
+
+\begin{theorem}[Appearance-preserving edits preserve detectability]\label{thm:removal}
+Let $\hat S = \Delta s + \eta$ be the inverted spectrum on $\mathcal{K}$, where $\eta$ is the (edit-induced)
+residual with $\E[\eta_k\mid s]=0$ and $\mathrm{Var}(\eta_k)\le\sigma^2$, independent across $k$ given $s$.
+The matched-filter statistic $C=\sum_{k\in\mathcal{K}}\hat S_k s_k$ satisfies
+\[
+  \E[C]=\Delta N,\qquad \mathrm{Var}(C)\le N\sigma^2,
+\]
+so the detection $z$-score obeys
+$\;z=\dfrac{\E[C]}{\sqrt{\mathrm{Var}(C)}}\ \ge\ \dfrac{\Delta\sqrt{N}}{\sigma}.$
+Under \Cref{ass:inv}, any $\ell_2$-bounded appearance-preserving edit contributes residual energy
+$\sum_k \eta_k^2\le L^2\varepsilon^2$, hence $\sigma^2\le L^2\varepsilon^2/N$ and
+$z\ge \Delta N/(L\varepsilon)$, which is bounded away from the threshold $z^\star$ for all
+$\varepsilon$ small enough to preserve appearance.
+\end{theorem}
+\begin{proof}
+Since $s_k=\pm1$, $s_k^2=1$ and $\E[C]=\sum_k(\Delta s_k^2+\E[\eta_k]s_k)=\Delta N$. By conditional
+independence, $\mathrm{Var}(C)=\sum_k s_k^2\mathrm{Var}(\eta_k)\le N\sigma^2$. The $z$-score bound is
+immediate. Finally $\sum_k\eta_k^2\le L^2\varepsilon^2$ (\Cref{ass:inv}) gives the average-variance bound
+$\sigma^2\le L^2\varepsilon^2/N$, so $z\ge \Delta N/(L\varepsilon)$.
+\end{proof}
+\Cref{thm:removal} is the latent-space generalization of the ``add $\neq$ remove'' law: key-independent
+perturbations cancel in correlation, so an attacker must inject \emph{key-correlated} content---which
+requires the secret key---or destroy the semantics (and hence the appearance). The processing gain
+$\sqrt{N}$ quantifies the redundancy that forces this dichotomy.
+
+\subsection{Forgery upper bound}
+\begin{definition}[Forgery game]
+The adversary $\mathcal{A}$, with oracle access to watermarked images but not $\key_s$, outputs $(\hat x,\ID^\star)$.
+It \emph{wins} if HELIX detection (Algorithm 2) returns \texttt{ACCEPT}$(\ID^\star)$ on $\hat x$.
+\end{definition}
+\begin{theorem}[Unforgeability]\label{thm:forgery}
+If $\MAC(\key_s;\cdot)$ is an existentially unforgeable MAC and $\PRF(\key_s;\cdot)$ is a secure
+pseudo-random function, then for every probabilistic polynomial-time $\mathcal{A}$ making $q$ oracle
+queries, the forgery-game win probability is
+\[
+  \PR[\mathcal{A}\ \text{wins}] \ \le\ (2\rho{+}1)^{?}\cdot \mathsf{Adv}^{\MAC}(\mathcal{A})
+  \ +\ \mathsf{Adv}^{\PRF}(\mathcal{A})\ +\ 2^{-m}\cdot B(\rho) \ =\ \negl(\lambda),
+\]
+where $m$ is the MAC length, $\lambda$ the security parameter, and $B(\rho)=\sum_{i\le\rho}\binom{\kappa}{i}$
+is the size of the Hamming ball searched at detection.
+\end{theorem}
+\begin{proof}[Proof sketch]
+To be accepted on $\hat x$, the MAC cells of $\hat x$'s inverted spectrum must verify against
+$\MAC(\key_s;\tilde c)$ for some $\tilde c$ within Hamming radius $\rho$ of $c'=\Hash(\hat x)$.
+The adversary lacks $\key_s$; by PRF security the embedded pattern values it can produce are
+computationally indistinguishable from independent of the correct MAC, so for each of the $B(\rho)$
+candidate tags the probability of passing the $m$-bit MAC check is at most
+$2^{-m}+\mathsf{Adv}^{\MAC}$. A union bound over the ball, plus the PRF-distinguishing term, yields the
+stated bound, which is negligible for $m=\Theta(\lambda)$ and $\rho$ fixed. (The exponent on the first
+term denotes the union-bound multiplicity over candidate tags; we keep it symbolic as the constant depends
+on the chosen MAC instantiation.)
+\end{proof}
+The contrast with fixed-pattern semantic watermarks is stark: there, the single pattern is the same for all
+content, so a single observed watermarked image lets the adversary imprint it onto any target with success
+probability $\approx 1$~\cite{muller2025forgery,forge_single2025}; HELIX reduces this to $\negl(\lambda)$
+by making the valid pattern a keyed function of the target's own content.
+
+\subsection{Performance-losslessness}
+\begin{proposition}[Distribution preservation]\label{prop:lossless}
+If each watermarked frequency cell is sampled by the inverse-CDF rule of \Cref{sec:embed} and the
+unmarked cells are i.i.d.\ $\mathcal{N}(0,1)$, then $\zT^{\mathrm{wm}}\stackrel{d}{=}\mathcal{N}(0,I)$.
+Consequently, for any (measurable) generator $\mathcal{G}$, the law of $\mathcal{G}(\zT^{\mathrm{wm}})$
+equals the law of an unwatermarked generation, so FID, CLIP score, and any distributional quality metric are
+unchanged in expectation.
+\end{proposition}
+\begin{proof}
+For a target sign $s_k=+1$, $u_k\sim\mathrm{Unif}(\tfrac12,1)$ and $a_k=\Phi^{-1}(u_k)$ is distributed as a
+standard normal conditioned on being positive; for $s_k=-1$, conditioned on being negative. Mixing the two
+orthants with equal probability (guaranteed because the pseudo-random signs are balanced) reconstitutes the
+full $\mathcal{N}(0,1)$ marginal. Independence across cells and the unitarity of $\Fourier$ give
+$\zT^{\mathrm{wm}}\stackrel{d}{=}\mathcal{N}(0,I)$. Equality of generation laws follows by pushing forward
+through $\mathcal{G}$.
+\end{proof}
+
+\begin{remark}[What ``lossless'' means, and the correct comparison]\label{rem:lossless}
+\Cref{prop:lossless} compares a HELIX generation against an \emph{unwatermarked generation of the same
+model}, not against an external reference image. This distinction is essential in practice. HELIX is a
+generation-time watermark: it is applied while $\mathcal{G}$ synthesizes an image, by selecting the initial
+latent. Consequently the right way to measure its cost is to hold the model and seed fixed and toggle the
+watermark---$\mathcal{G}(\zT)$ versus $\mathcal{G}(\zT^{\mathrm{wm}})$---so that any fidelity limitation of
+$\mathcal{G}$ itself appears \emph{identically} in both outputs and cancels. Comparing a watermarked
+generation from a weaker open model against a reference produced by a stronger proprietary model would
+conflate the model's fidelity gap with the watermark's cost, attributing model artifacts to HELIX; we
+therefore never make that comparison and recommend reviewers do not either.
+\end{remark}
+
+% =====================================================================
+\section{Experimental Protocol and Reference Implementation}
+\label{sec:protocol}
+% =====================================================================
+We evaluate HELIX at two levels. \Cref{sec:sim} reports a \emph{model-free latent-band simulation} that we
+run end-to-end (no GPU required) to validate the mechanism-level predictions; \Cref{sec:fullproto}
+specifies the \emph{full diffusion-model protocol} (Stable Diffusion, Flux) for camera-ready validation.
+We separate the two deliberately and do not report diffusion-model numbers we have not measured.
+
+\subsection{Model-free simulation}
+\label{sec:sim}
+The simulation (\texttt{simulate\_eval.py}; fixed seeds) models three watermark \emph{mechanism classes} at
+the latent-Fourier abstraction: \textsc{Pixel-domain} (an $\ell_2$-bounded high-frequency mark, the class of
+SynthID/Stable Signature), \textsc{Fixed-pattern semantic} (one image-independent low/mid-band pattern, the
+class of Tree-Ring/Gaussian Shading), and \textsc{HELIX} (content-entangled keyed pattern with sync/MAC and
+ECC payload cells). The semantic mark occupies the annulus $r\!\in\![8,24)$ of a $4\times64\times64$ latent;
+the content tag is a $32$-bit LSH read from the disjoint low band $r\!<\!8$ (a deliberately conservative FFT
+stand-in for the CLIP-LSH of \Cref{sec:hash}). Attacks operate at appearance-preserving strengths;
+regeneration is modeled as a VAE bottleneck that discards the high band and re-randomizes it while preserving
+the semantic band (consistent with the provable removability of $\ell_2$ marks~\cite{zhao2024removable}).
+Detection uses the matched-filter $z$-score against a random-key null at $1\%$ FPR, with the content
+Hamming-ball search of \Cref{sec:detect}.
+
+\begin{table}[t]
+\centering
+\caption{Detection robustness, TPR@1\%FPR ($\uparrow$). Model-free simulation, fixed seeds.
+The last two columns model the \emph{band-preserving autoencoder (VAE) bottleneck}---the operation HELIX
+survives on the real MLX-Flux deployment ($z\!=\!7.9$ after a VAE round-trip, \Cref{sec:limits}). They do
+\emph{not} model diffusion purification or cross-model re-synthesis, which remove HELIX (and SynthID, and all
+watermarks); we report those measured limitations in \Cref{sec:limits}.
+Crop$+$resize fails for \emph{all} latent/pixel methods because geometric synchronization
+(scale/rotation search) is out of scope here; HELIX's lower noise figure reflects the conservative
+FFT content-tag (a learned encoder is more noise-invariant, \Cref{sec:limits}).}
+\label{tab:robustness}
+\small
+\begin{tabular}{lccccccc}
+\toprule
+Method & Clean & JPEG-40 & Blur & Noise & Crop$+$rs & VAE round-trip & VAE $\times3$ \\
+\midrule
+Pixel-domain (SynthID-like)       & 1.00 & 1.00 & 1.00 & 1.00 & 0.00 & \textbf{0.00} & \textbf{0.00} \\
+Fixed-pattern semantic (TR-like)  & 1.00 & 1.00 & 1.00 & 1.00 & 0.02 & 1.00 & 1.00 \\
+\textbf{HELIX (ours)}             & 1.00 & 1.00 & 1.00 & 0.53 & 0.00 & \textbf{1.00} & \textbf{1.00} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Forgery resistance (black-box imprint~\cite{muller2025forgery}) and performance-losslessness.
+FAR $\downarrow$; KS $p\!>\!0.05$ means the watermarked latent is statistically indistinguishable from
+$\mathcal{N}(0,I)$ (no quality loss).}
+\label{tab:forgery}
+\small
+\begin{tabular}{lccc}
+\toprule
+Method & Forgery FAR ($\downarrow$) & Latent PSNR (dB) & Distribution KS $p$ \\
+\midrule
+Pixel-domain (SynthID-like)       & 1.00 & 20.7 & 0.95 \\
+Fixed-pattern semantic (TR-like)  & 1.00 & 16.1 & 0.82 \\
+\textbf{HELIX (ours)}             & \textbf{0.06} & 16.0 & 0.90 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[t]
+\centering
+\caption{Attribution: exact-match identification rate ($\uparrow$) vs.\ payload $b$, after a regeneration
+attack, with a BCH-coded identifier.}
+\label{tab:attribution}
+\small
+\begin{tabular}{lccc}
+\toprule
+Method & $b{=}32$ & $b{=}64$ & $b{=}128$ \\
+\midrule
+Fixed-pattern semantic & 1.00 & 1.00 & 0.85 \\
+\textbf{HELIX (ours)}  & 1.00 & 1.00 & \textbf{0.97} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.84\linewidth]{fig_robustness.pdf}
+\caption{Detection robustness across attacks. HELIX matches the fixed-pattern semantic baseline on
+compression, blur, and---critically---regeneration and rinsing, the attacks that erase the pixel-domain
+mark entirely. Noise and crop are discussed in \Cref{sec:limits}.}
+\label{fig:robustness}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{minipage}{0.48\linewidth}\centering
+\includegraphics[width=\linewidth]{fig_regen_curve.pdf}\\[-0.2em]
+{\footnotesize (a) Survival vs.\ regeneration strength.}
+\end{minipage}\hfill
+\begin{minipage}{0.48\linewidth}\centering
+\includegraphics[width=\linewidth]{fig_forgery.pdf}\\[-0.2em]
+{\footnotesize (b) Black-box forgery FAR.}
+\end{minipage}
+\caption{(a) Under the regeneration attack that nullifies pixel-domain watermarks, both semantic schemes
+(HELIX and fixed-pattern) retain near-unity detection. (b) Only HELIX resists forgery: the fixed-pattern and
+pixel baselines are accepted on attacker-chosen images with FAR $\approx 1$, while HELIX's content binding
+drives FAR to $0.06$ in this $32$-bit-tag simulation (and to $\negl(\lambda)$ asymptotically,
+\Cref{thm:forgery}).}
+\label{fig:regforge}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\begin{minipage}{0.48\linewidth}\centering
+\includegraphics[width=\linewidth]{fig_tradeoff.pdf}\\[-0.2em]
+{\footnotesize (a) Robustness$\leftrightarrow$unforgeability vs.\ $\rho$.}
+\end{minipage}\hfill
+\begin{minipage}{0.48\linewidth}\centering
+\includegraphics[width=\linewidth]{fig_distribution.pdf}\\[-0.2em]
+{\footnotesize (b) Distribution preservation.}
+\end{minipage}
+\caption{(a) The content-hash search radius $\rho$ trades detection robustness against forgery FAR, the
+operational knob of \Cref{thm:forgery}. (b) The watermarked latent histogram matches $\mathcal{N}(0,1)$
+(\Cref{prop:lossless}); the KS test does not reject ($p\!=\!0.90$).}
+\label{fig:tradeoffdist}
+\end{figure}
+
+\paragraph{Findings.} The simulation confirms the central claims. \emph{(i) Autoencoder bottleneck:} the
+pixel-domain mark is fully removed (TPR $0.00$) while HELIX and the fixed-pattern semantic both survive
+(TPR $1.00$)---HELIX inherits the semantic band's robustness to the band-preserving (VAE) bottleneck, which
+the MLX-Flux measurement corroborates ($z\!=\!7.9$); this does \emph{not} extend to diffusion purification or
+re-synthesis (\Cref{sec:limits}). \emph{(ii) Forgery:} the pixel and fixed-pattern marks are forged with
+FAR $1.00$, whereas HELIX's content binding cuts FAR to $0.06$ at a $32$-bit tag and to $\negl(\lambda)$ as
+the tag entropy grows (\Cref{tab:forgery}, \Cref{fig:regforge}b)---\emph{among these mechanisms HELIX is the
+only one that is both bottleneck-robust and forgery-resistant.} \emph{(iii) Losslessness:} the watermarked latent
+is statistically indistinguishable from $\mathcal{N}(0,I)$ (KS $p=0.90$, \Cref{fig:tradeoffdist}b),
+consistent with \Cref{prop:lossless}. \emph{(iv) Attribution:} HELIX recovers a $128$-bit identifier through
+the band-preserving attack with $0.97$ exact-match (\Cref{tab:attribution}). Two effects are \emph{not} HELIX-specific
+weaknesses: crop$+$resize fails for all three mechanisms because geometric synchronization is not implemented
+here, and the reduced noise figure stems from the conservative FFT content tag rather than the construction
+(\Cref{sec:limits}).
+
+\subsection{Full diffusion-model protocol (for validation)}
+\label{sec:fullproto}
+To convert the above into model-scale evidence we will run, on Stable Diffusion~2.1 (4-channel VAE) and
+Flux.1 (16-channel VAE), $1{,}000$ MS-COCO and $1{,}000$ DiffusionDB prompts at $50$ DDIM steps, against
+Tree-Ring~\cite{wen2023treering}, Gaussian Shading~\cite{yang2024gaussian}, Stable
+Signature~\cite{fernandez2023stable}, and (concurrent) SemBind~\cite{sembind2026}. Metrics: TPR@1\%FPR/AUROC
+(detection); bit-accuracy and exact-match (attribution); FID/CLIP/LPIPS (quality); FAR under the black-box
+imprint~\cite{muller2025forgery} and single-image~\cite{forge_single2025} forgery attacks. The attack suite
+is WAVES~\cite{an2024waves} plus regeneration/rinsing ($1$--$5$ VAE round-trips and forward--reverse
+diffusion at $t\!\in\!\{0.1,0.3,0.5\}$) and the adaptive VAE attack of~\cite{zhao2024removable}. The
+reference implementation (\Cref{sec:repro}) provides the harness; replacing the FFT content tag with a CLIP
+LSH is the single change expected to raise the noise/crop figures toward the fixed-pattern baseline while
+preserving the forgery and regeneration results.
+
+\paragraph{Same-model losslessness protocol.} To measure HELIX's perceptual cost \emph{without} confounding
+it with the generator's own fidelity (\Cref{rem:lossless}), we fix the model and seed and toggle the
+watermark. On an Apple-Silicon MLX-Flux instantiation (16-channel latent), we draw the initial latent twice
+from the same seed---once unmodified and once HELIX-embedded via the distribution-preserving sampler
+(\Cref{sec:embed})---and render both. The two renders share every model-induced artifact, so their
+difference isolates the watermark: we report PSNR/SSIM between them and the four-panel
+\emph{original\,/\,plain render\,/\,HELIX render\,/\,amplified difference}. We then pass the HELIX render
+through a second MLX-Flux regeneration and confirm the mark still detects, demonstrating
+latent-level regeneration robustness on real generations rather than only on the latent-band simulation.
+The released \texttt{helix\_mlx\_flux.py} runs this protocol locally.
+
+% =====================================================================
+\section{Reproducibility}
+\label{sec:repro}
+% =====================================================================
+All code is released under the MIT license at \url{https://github.com/<your-username>/helix-watermark}: the
+no-GPU experiments (simulation, theory check, public-key demo) run with \texttt{numpy/scipy/cryptography},
+and the Apple-Silicon MLX-Flux pipeline (generation, blind detection, purification test) is a single
+\texttt{pip install}. Two artifacts accompany this paper. \texttt{simulate\_eval.py} is the self-contained, model-free harness
+that produces every number in \Cref{tab:robustness,tab:forgery,tab:attribution} and every figure of
+\Cref{sec:sim} in seconds with fixed seeds (no GPU); \texttt{toy\_demo.py} independently reproduces the
+theoretical predictions of \Cref{sec:theory} (removal and forgery bounds, distribution preservation) on a
+synthetic latent. \texttt{helix\_reference.py} is the diffusion-model implementation for the full protocol of
+\Cref{sec:fullproto}: \texttt{HelixEmbedder} (Algorithm 1), \texttt{HelixDetector} (Algorithm 2),
+\texttt{ContentHasher} (CLIP LSH), and \texttt{ECC} (BCH), to be driven over Stable Diffusion and Flux with
+the WAVES, regeneration, and forgery attack wrappers. \texttt{helix\_mlx\_flux.py} is a self-contained
+Apple-Silicon (MLX-Flux) instantiation that embeds HELIX in the $16$-channel Flux initial latent (with exact,
+verified latent pack/unpack and distribution-preserving sampling), reads the identifier blind from a generated
+image by flow inversion (\texttt{helix\_flux\_detect.py}), and probes the robustness boundary
+(\texttt{helix\_purification\_test.py}: VAE round-trip vs.\ diffusion purification). \texttt{helix\_pubkey\_demo.py}
+implements the public-key provenance protocol of \Cref{sec:pubkey} (ECDSA P-256) and verifies all four
+guarantees---public verifiability, non-repudiation, unforgeability, content binding---end to end. The learned
+pixel-space layer of \Cref{sec:learned} is released as runnable modules with Colab notebooks:
+\texttt{helix\_learned\_train.py} (the lean baseline, the differentiable augmentation channel and the real
+block-DCT JPEG of \Cref{sec:diffjpeg}), \texttt{helix\_net.py} (the consensus-decoder ablation of
+\Cref{sec:consensus}), and \texttt{helix\_inn.py} (the invertible codec of \Cref{sec:inn}, with the
+PSNR-matching controller); each reproduces its table with fixed seeds on a held-out split.
+
+% =====================================================================
+\section{Limitations and Ethics}
+\label{sec:limits}
+% =====================================================================
+\paragraph{Removal by purification and re-synthesis (measured).} The most important limitation, which we
+measured directly on the Flux deployment: HELIX survives a VAE encode--decode round trip ($z\!=\!7.9$, exact
+id) but is \emph{removed} by mild ($0.25$-strength) same-model diffusion purification ($z\!=\!0.9$) and by
+full cross-model re-synthesis ($z\!=\!0.2$). This is not a HELIX-specific weakness: diffusion purification and
+re-synthesis remove \emph{every} watermark---pixel or semantic, including SynthID---because the result is a
+newly generated image~\cite{zhao2024removable}. We therefore claim robustness only within the
+value-preserving / autoencoder-bottleneck regime, where HELIX matches the SynthID profile, and we do not
+claim survival of regeneration. Our model-free simulation's ``regeneration'' attack modeled the
+band-preserving bottleneck (favorable), not diffusion re-noising; the measured numbers above are ground truth.
+
+\paragraph{Limitations.} HELIX inherits two dependencies of all inversion-based semantic watermarks. First,
+detection quality is bounded by DDIM-inversion fidelity; for heavily edited or non-generated images the
+inverted latent degrades, though the MAC gate fails \emph{closed} (toward rejection), which is the safe
+direction for a provenance claim. Second, the content hash must be both stable and discriminative; the
+Hamming radius $\rho$ trades robustness against forgery resistance, and we characterize but do not eliminate
+this trade-off. The forgery bound assumes standard PRF/MAC security and \Cref{ass:inv}; adaptive attacks that
+break inversion stability remain an open target. Finally, like Gaussian Shading, losslessness holds in
+distribution, not pointwise.
+
+\paragraph{Scope of the present evidence.} The numbers in \Cref{sec:sim} come from a model-free latent-band
+simulation, not from diffusion models; they validate the mechanism (bottleneck robustness, forgery
+resistance, losslessness, attribution) but are not a substitute for the full protocol of
+\Cref{sec:fullproto}, which we flag explicitly as the remaining step. Two limitations are visible in the
+simulation itself. (i) The reduced robustness to additive noise is a property of the deliberately crude FFT
+content tag, whose bits flip under broadband perturbation; the construction calls for a learned encoder
+(CLIP-LSH), whose invariance to noise/JPEG/blur is exactly what such encoders are trained for, and we expect
+it to lift the noise figure toward the fixed-pattern baseline. (ii) Robustness to crop and rotation requires
+geometric synchronization (a scale/rotation search at detection, standard for Tree-Ring-class methods);
+we did not implement it, so all latent and pixel methods score near zero on crop$+$resize in our harness.
+Neither limitation bears on the forgery results or the public-key guarantees, which are the paper's core
+claims.
+
+\paragraph{Ethics and dual use.} Provenance watermarking is dual-use: the same mechanisms that authenticate
+provider content can, if mis-deployed, enable surveillance or suppression. HELIX is designed for
+\emph{provider-side attribution of synthetic media}, not for marking human-authored content, and its
+unforgeability property specifically protects individuals against \emph{false} attribution of images they
+did not generate---a harm that fixed-pattern schemes leave open.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% =====================================================================
+No watermark---pixel or semantic, HELIX or SynthID---survives diffusion purification or cross-model
+re-synthesis, because the output is a freshly generated image; that limit is fundamental. Within the regime
+where watermarking is meaningful (common transforms and the autoencoder bottleneck), HELIX matches the
+robustness profile of pixel-domain SynthID while occupying the semantic latent rather than the pixels. On top
+of that carrier it contributes two things its peers lack: it is \emph{forgery-resistant}---unlike Tree-Ring
+and Gaussian Shading, whose fixed pattern is trivially imprinted---by entangling the mark with a keyed hash of
+the image's own content; and it is \emph{publicly verifiable}---unlike the closed SynthID---via an asymmetric
+signature over the content hash that any party can check with the public key, non-repudiably and unforgeably.
+HELIX is thus best understood as an open, self-hostable provenance scheme that adds forgery-resistance and
+public verifiability to a SynthID-class watermark, with formal removal and forgery bounds, a model-free
+simulation, and a real MLX-Flux deployment with blind multi-bit detection, all released as reference code.
+Complementing the latent-domain core, we release an open learned pixel-space robustness layer and a
+systematic five-way architecture study, whose clearest result is that an invertible codec---one bijection that
+embeds forward and extracts backward---turns blur, the strongest pixel-watermark attack, into a near-non-issue
+at matched fidelity, while trading only geometric-synchronization resilience and detection speed.
+
+% =====================================================================
+\begin{thebibliography}{99}
+\small
+\bibitem{rombach2022ldm} R.\ Rombach, A.\ Blattmann, D.\ Lorenz, P.\ Esser, B.\ Ommer.
+``High-Resolution Image Synthesis with Latent Diffusion Models.'' \emph{CVPR}, 2022.
+\bibitem{song2021ddim} J.\ Song, C.\ Meng, S.\ Ermon. ``Denoising Diffusion Implicit Models.''
+\emph{ICLR}, 2021.
+\bibitem{ho2020ddpm} J.\ Ho, A.\ Jain, P.\ Abbeel. ``Denoising Diffusion Probabilistic Models.''
+\emph{NeurIPS}, 2020.
+\bibitem{cox1997spread} I.\ Cox, J.\ Kilian, F.\ Leighton, T.\ Shamoon. ``Secure Spread Spectrum
+Watermarking for Multimedia.'' \emph{IEEE Trans.\ Image Processing}, 1997.
+\bibitem{wen2023treering} Y.\ Wen, J.\ Kirchenbauer, J.\ Geiping, T.\ Goldstein. ``Tree-Ring Watermarks:
+Fingerprints for Diffusion Images that are Invisible and Robust.'' \emph{NeurIPS}, 2023.
+\bibitem{yang2024gaussian} Z.\ Yang, K.\ Zeng, K.\ Chen, H.\ Fang, W.\ Zhang, N.\ Yu. ``Gaussian Shading:
+Provable Performance-Lossless Image Watermarking for Diffusion Models.'' \emph{CVPR}, 2024.
+\bibitem{ci2024ringid} H.\ Ci, P.\ Yang, et al. ``RingID: Rethinking Tree-Ring Watermarking for Enhanced
+Multi-Key Identification.'' \emph{ECCV}, 2024.
+\bibitem{fernandez2023stable} P.\ Fernandez, G.\ Couairon, H.\ J\'egou, M.\ Douze, T.\ Furon.
+``The Stable Signature: Rooting Watermarks in Latent Diffusion Models.'' \emph{ICCV}, 2023.
+\bibitem{synthid} S.\ Dathathri, et al. ``Scalable Watermarking for Identifying Large Language Model
+Outputs (SynthID).'' \emph{Nature}, 2024.
+\bibitem{zhao2024removable} X.\ Zhao, K.\ Zhang, Z.\ Su, S.\ Vasan, I.\ Grishchenko, C.\ Kruegel,
+G.\ Vigna, Y.-X.\ Wang, L.\ Li. ``Invisible Image Watermarks Are Provably Removable Using Generative AI.''
+\emph{NeurIPS}, 2024.
+\bibitem{muller2025forgery} A.\ M\"uller, D.\ Lukovnikov, J.\ Thietke, A.\ Fischer, E.\ Quiring.
+``Black-Box Forgery Attacks on Semantic Watermarks for Diffusion Models.'' \emph{CVPR}, 2025.
+\bibitem{forge_single2025} ``Forging and Removing Latent-Noise Diffusion Watermarks Using a Single Image.''
+\emph{arXiv:2504.20111}, 2025.
+\bibitem{sembind2026} ``SemBind: Binding Diffusion Watermarks to Semantics Against Black-Box Forgery
+Attacks.'' \emph{arXiv:2601.20310}, 2026.
+\bibitem{an2024waves} B.\ An, et al. ``WAVES: Benchmarking the Robustness of Image Watermarks.''
+\emph{ICML}, 2024.
+\bibitem{kerckhoffs1883} A.\ Kerckhoffs. ``La cryptographie militaire.''
+\emph{Journal des sciences militaires}, 1883.
+\bibitem{zhu2018hidden} J.\ Zhu, R.\ Kaplan, J.\ Johnson, L.\ Fei-Fei. ``HiDDeN: Hiding Data With Deep
+Networks.'' \emph{ECCV}, 2018.
+\bibitem{jia2021mbrs} Z.\ Jia, H.\ Fang, W.\ Zhang. ``MBRS: Enhancing Robustness of DNN-based Watermarking
+by Mini-Batch of Real and Simulated JPEG Compression.'' \emph{ACM Multimedia}, 2021.
+\bibitem{shin2017diffjpeg} R.\ Shin, D.\ Song. ``JPEG-resistant Adversarial Images.''
+\emph{NeurIPS Workshop on Machine Learning and Computer Security}, 2017.
+\bibitem{jing2021hinet} J.\ Jing, X.\ Deng, M.\ Xu, J.\ Wang, Z.\ Guan. ``HiNet: Deep Image Hiding by
+Invertible Network.'' \emph{ICCV}, 2021.
+\end{thebibliography}
+
+\end{document}

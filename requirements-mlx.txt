@@ -1,0 +1,10 @@
+# Apple Silicon (macOS) only — for real Flux generation + blind detection
+# Install AFTER requirements.txt
+mlx>=0.18
+mflux>=0.18
+# FLUX.1-schnell is gated on Hugging Face:
+#   1) accept the license at https://huggingface.co/black-forest-labs/FLUX.1-schnell
+#   2) huggingface-cli login   (or: export HF_TOKEN=...)
+# Non-gated 4-bit alternative (smaller/faster), then set MFLUX_MODEL_PATH:
+#   hf download dhairyashil/FLUX.1-schnell-mflux-4bit --local-dir ~/flux-schnell-4bit
+#   export MFLUX_MODEL_PATH=~/flux-schnell-4bit

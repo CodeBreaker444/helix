@@ -1,0 +1,526 @@
+\documentclass[11pt]{article}
+
+% ---------- Packages (base-TeXLive only) ----------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{array}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+\usepackage{cleveref}
+
+\newcommand{\PH}[2]{\fbox{\parbox[c][#1][c]{0.95\linewidth}{\centering\itshape\small
+  [\,Placeholder\,]\\[2pt] #2}}}
+
+\newcommand{\wm}{x_{\mathrm{wm}}}
+\newcommand{\BCE}{\mathrm{BCE}}
+
+\title{\textbf{Invertible Neural Watermarking:\\
+A Bijective Codec that Improves the Fidelity--Robustness Frontier}\thanks{Code, notebooks, and
+reproduction scripts: \url{https://github.com/<your-username>/helix-watermark}}}
+
+\author{
+  Govardhan Chitrada\\
+  ViSNET AI Technology Private Limited\\
+  \texttt{govardhan444krishna@gmail.com}
+}
+\date{July 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Learned image watermarks (HiDDeN, MBRS, Stable Signature) embed a payload as a small pixel-space residual and
+recover it with a trained extractor, gaining robustness by training \emph{through} a differentiable channel of
+image distortions. Within this family, robustness is governed by a fidelity--robustness trade-off: at a fixed
+perceptual budget (PSNR) some distortions---most stubbornly Gaussian blur, which erases the high-frequency
+residual---remain hard. We ask a simple question: \emph{does architecture help beyond a lean convolutional
+baseline, and if so, which change?} We answer it with a controlled, matched-fidelity study. First, we show
+that a faithful differentiable JPEG---an $8{\times}8$ block-DCT quantization channel rather than the common
+frequency-lowpass proxy---raises JPEG bit-accuracy from $0.84$ to $0.98$. Second, across six architectural
+augmentations of the baseline (a frequency-embedding branch, content-conditioning, multi-scale decoding, a
+reliability-weighted spatial consensus, a spatial-transformer synchronizer, and a perceptual amplitude mask),
+\emph{none} improves worst-case robustness at matched budget, and content-conditioning destabilizes training
+outright---a useful negative result that isolates the decoder as the wrong place to intervene. Third, an
+\emph{invertible} codec---a single coupling network whose extractor is the inverse computation of the
+embedder, sharing all weights---\emph{does} beat the baseline at matched PSNR ($32.9$ vs $32.5$\,dB): it raises
+worst-case bit-accuracy from $0.883$ to $0.903$ and turns blur from the dominant failure ($0.883$) into a
+near-non-issue ($0.999$), winning $7$ of $10$ transformations. We are careful about what this does \emph{not}
+mean: discarding the codec's second output at detection makes recovery a \emph{learned} inverse, not an exact
+one, so the gain is an empirical property of a shared-weight invertible backbone, not a losslessness
+guarantee. The codec trades a modest reduction on the geometric-synchronization operations (crop,
+native-window) and a higher detection cost. All results are on a held-out split with fixed seeds and released
+as runnable notebooks.
+\end{abstract}
+
+% =====================================================================
+\section{Introduction}
+% =====================================================================
+Provenance for synthetic and natural images increasingly relies on \emph{invisible watermarks}: a signal
+embedded in the image itself, robust to the transforms an image undergoes online. \emph{Learned} pixel-space
+watermarks---HiDDeN~\cite{zhu2018hidden}, MBRS~\cite{jia2021mbrs}, StegaStamp~\cite{tancik2020stegastamp}, and
+Stable Signature~\cite{fernandez2023stable}---train an encoder to add a small residual carrying a payload and
+a decoder to read it back, acquiring robustness by backpropagating through a differentiable layer of
+distortions (crop, blur, noise, JPEG). They are fast (single forward pass), resolution-flexible, and ship with
+open weights. Their central limitation is a \emph{trade-off}: a stronger watermark is more robust but more
+visible, and at any fixed PSNR some distortions remain hard. In our measurements the hardest is Gaussian blur,
+which is a low-pass filter and thus erases exactly the high-frequency band where an imperceptible residual
+prefers to live.
+
+Faced with this, the natural instinct is to make the network more elaborate---a frequency branch, an attention
+decoder, content-adaptive conditioning. We report a controlled study of whether such elaborations actually
+help, holding the training channel, payload length, and \emph{perceptual budget} fixed so that comparisons are
+apples-to-apples. Our findings are mostly cautionary and one of them is positive.
+
+\paragraph{Contributions.}
+\begin{enumerate}[leftmargin=1.5em,itemsep=2pt,topsep=2pt]
+  \item \textbf{A faithful differentiable JPEG.} Replacing the common frequency-lowpass proxy with a real
+  $8{\times}8$ block-DCT quantization channel (a straight-through DiffJPEG~\cite{shin2017diffjpeg}) lifts JPEG
+  bit-accuracy from $0.84$ to $0.98$ and moves the accuracy bottleneck off JPEG entirely (\Cref{sec:jpeg}).
+  \item \textbf{A systematic architecture study with honest negatives.} Six intuitive augmentations of a lean
+  content-independent baseline---frequency embedding, content-conditioning, multi-scale decoding, reliability-
+  weighted consensus, learned geometric synchronization, and perceptual masking---\emph{fail} to improve
+  worst-case robustness at matched budget; content-conditioning destabilizes training. This localizes the
+  decoder as the wrong lever (\Cref{sec:study}).
+  \item \textbf{An invertible codec that improves the frontier.} A shared-weight coupling network whose
+  extractor is the inverse computation of the embedder beats the baseline at matched PSNR---worst-case
+  $0.883\!\to\!0.903$, blur $0.883\!\to\!0.999$---for a principled architectural reason we state precisely and
+  without overclaiming (\Cref{sec:inn,sec:results}).
+  \item \textbf{Head-free detection.} Presence is read from payload agreement (bit-match), giving AUROC and
+  TPR@$1\%$FPR ${\approx}1.0$ without a separate, training-unstable validity head (\Cref{sec:detect}).
+\end{enumerate}
+
+\paragraph{Scope.} This is a paper about \emph{pixel-space} learned watermarking. Such marks are removed by
+full generative re-synthesis (regeneration)~\cite{zhao2024removable}; we make no robustness claim against it,
+and evaluate only the value-preserving photometric and geometric transforms that watermarks are meant to
+survive.
+
+% =====================================================================
+\section{Background and Related Work}
+\label{sec:related}
+% =====================================================================
+\paragraph{Learned watermarking.} HiDDeN~\cite{zhu2018hidden} introduced the encoder/noise-layer/decoder
+template; MBRS~\cite{jia2021mbrs} emphasized robustness to real and simulated JPEG by mixing them in
+mini-batches; StegaStamp~\cite{tancik2020stegastamp} targeted physical (print--recapture) robustness; Stable
+Signature~\cite{fernandez2023stable} roots the mark in a diffusion decoder. All place the payload in a pixel
+residual read by a convolutional decoder, typically with global pooling for translation robustness. Our lean
+baseline is of this class.
+
+\paragraph{Differentiable JPEG.} Because JPEG quantization is non-differentiable, training-through requires a
+differentiable surrogate. A frequency-lowpass proxy is common but does not reproduce block-DCT quantization;
+DiffJPEG~\cite{shin2017diffjpeg} models the true pipeline with a straight-through rounding estimator. We adopt
+the latter and quantify the difference it makes.
+
+\paragraph{Invertible networks for hiding.} Invertible neural networks (INNs), built from coupling
+layers~\cite{dinh2017realnvp}, run one set of weights forward and backward. HiNet~\cite{jing2021hinet} and
+related image-hiding work use an INN so that hiding and revealing share parameters. We use an additive-coupling
+INN as a \emph{watermark codec} and, importantly, are precise about what the invertible structure does and
+does not guarantee once the auxiliary output is dropped at detection (\Cref{sec:inn}).
+
+% =====================================================================
+\section{Setup: baseline, training channel, and evaluation}
+\label{sec:setup}
+% =====================================================================
+\paragraph{Task.} A payload $m\in\{0,1\}^{L}$ ($L{=}32$) is embedded into an image $x\in[0,1]^{3\times H\times
+W}$ ($H{=}W{=}128$) as $\wm=x+\Delta$ and recovered from a possibly-distorted $\wm$. We report per-transform
+\emph{bit-accuracy} (fraction of correctly decoded bits) on a \emph{held-out} image split, the container
+fidelity in PSNR (watermarked vs.\ cover), and detection metrics (\Cref{sec:detect}).
+
+\paragraph{Lean baseline.} A convolutional encoder tiles the message and predicts a bounded residual
+$\Delta=\tanh(\cdot)\,s/255$; a strided convolutional extractor with global average pooling returns payload
+logits. The encoder is deliberately \emph{content-independent} (the residual for a given payload does not adapt
+to image content)---a choice the ablation of \Cref{sec:study} justifies.
+
+\paragraph{Differentiable augmentation channel.} Each step draws a random transform $a$ and minimizes
+$\BCE(D(a(\wm)),m)+\lambda\,\lVert\wm-x\rVert_2^2$, backpropagating through $a$ so gradients teach invariance.
+The channel contains identity, an area/aspect \textsc{RandomResizedCrop}, a native-resolution sub-window
+(\emph{fragment}), \emph{cutout} occlusion, rescale, small rotation, Gaussian blur, additive noise, color
+jitter, and the differentiable JPEG of \Cref{sec:jpeg}. Data are $8{,}500$ training / $1{,}500$ held-out
+images; all numbers are on the held-out split.
+
+% =====================================================================
+\section{A real differentiable JPEG}
+\label{sec:jpeg}
+% =====================================================================
+JPEG is the most common transform an image undergoes online, yet its quantization step is non-differentiable.
+A frequency-lowpass \emph{proxy} attenuates high frequencies but does not reproduce JPEG's $8{\times}8$
+block-DCT quantization, so a model trained against it remains weak on \emph{real} JPEG. We implement a faithful
+differentiable JPEG: shift to $[-128,127]$, take the orthonormal $8{\times}8$ block DCT, divide by the standard
+JPEG luminance quantization table scaled by a random quality $Q\!\sim\!\mathrm{Unif}[30,95]$, round with a
+straight-through estimator ($\hat q=q+(\mathrm{round}(q)-q)_{\text{detach}}$), de-quantize, and invert. We
+verified this channel is monotone in quality (higher $Q\Rightarrow$ higher PSNR) and matches the qualitative
+behavior of a reference codec. Training through it raises JPEG bit-accuracy from $0.84$ to $0.98$
+(\Cref{tab:jpeg}), shifting the model's worst case from JPEG to blur.
+
+\begin{table}[h]
+\centering
+\caption{Effect of the JPEG augmentation on the trained lean model ($32$-bit, held-out, $300$ epochs).}
+\label{tab:jpeg}
+\small
+\begin{tabular}{lccc}
+\toprule
+JPEG augmentation in training & JPEG bit-acc & worst-op bit-acc & bottleneck op \\
+\midrule
+Frequency-lowpass proxy            & 0.84 & 0.84 & JPEG \\
+Real $8{\times}8$ block-DCT (ours) & \textbf{0.98} & \textbf{0.88} & blur \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+With the real JPEG channel, the lean baseline reaches identity $0.987$, JPEG $0.984$, and a worst case of
+$0.883$ at blur (PSNR $32.5$\,dB, single-pass detection $0.13$\,ms/image); \Cref{fig:baseline} gives the full
+profile. Blur is the sole operation below $0.92$ and sets the worst case, because blur is a low-pass filter and
+the imperceptible residual concentrates in the high frequencies it removes.
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.8\linewidth]{fig_learned_robustness.pdf}
+\caption{Lean baseline, per-transform bit-accuracy on the held-out split ($32$-bit, PSNR $32.5$\,dB). Blur
+(red) is the lone weak operation and sets the worst case.}
+\label{fig:baseline}
+\end{figure}
+
+% =====================================================================
+\section{Architecture study: what does not help}
+\label{sec:study}
+% =====================================================================
+Before proposing a new codec we ask whether elaborating the baseline helps, testing six augmentations under an
+identical training channel, payload, and budget. The consistent answer is no, and the failures are
+informative.
+
+\paragraph{Frequency and content branches.} Adding a second, global low-frequency copy of the payload
+(frequency branch) or conditioning the encoder on a code of the image (FiLM content-conditioning) both hurt
+(\Cref{tab:archA}). Content-conditioning is catastrophic: with it enabled and no frequency branch, training is
+frozen at chance (message loss pinned at $\ln 2$), because conditioning makes the \emph{same} payload encode
+differently per image, so the extractor cannot learn a fixed decoding. The lean, content-independent design
+converges fastest and highest---which is why we keep the encoder content-independent throughout.
+
+\begin{table}[h]
+\centering
+\caption{Encoder/decoder branches ($100$ epochs, held-out, identical schedule). $^\dagger$Message loss frozen
+at $\ln 2$---no learning.}
+\label{tab:archA}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Configuration & content-cond. & freq.\ branch & identity acc & worst-op acc & msg-loss ($\downarrow$)\\
+\midrule
+Full (content + freq)  & \checkmark & \checkmark & 0.604 & 0.568 & 0.587 \\
+$-$freq (content only) & \checkmark & $\times$   & 0.501 & 0.498 & $0.694^{\dagger}$ \\
+\textbf{Lean (content-independent)} & $\times$ & $\times$ & \textbf{0.826} & \textbf{0.718} & \textbf{0.310} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Structured decoders.} Keeping the content-independent encoder, we test decoder structure: a
+multi-scale, reliability-weighted \emph{consensus} pool that decodes at every cell of three feature scales and
+aggregates by a learned per-cell weight (it strictly generalizes global-average pooling, recovered by uniform
+single-scale weights). At matched budget the plain average-pool baseline is best; multi-scale actively hurts
+(the fine scale's many cells outvote the coarse, blur-robust scale) and reliability weighting is
+robustness-neutral (\Cref{tab:archB}). What \emph{does} transfer is detection: the per-cell agreement statistic
+gives head-free presence detection (\Cref{sec:detect}).
+
+\begin{table}[h]
+\centering
+\caption{Consensus-decoder ablation ($150$ epochs, held-out). \texttt{off/off} is the exact average-pooling
+baseline. Detection AUROC is the head-free bit-match statistic (\Cref{sec:detect}).}
+\label{tab:archB}
+\small
+\begin{tabular}{llcccc}
+\toprule
+Variant & reliability & multiscale & identity & blur ($=$worst) & det.\ AUROC \\
+\midrule
+\textbf{Baseline (avg-pool)} & $\times$ & $\times$ & \textbf{0.924} & \textbf{0.795} & 1.000 \\
+\;+ multiscale       & $\times$   & \checkmark & 0.886 & 0.682 & 0.999 \\
+\;+ reliability      & \checkmark & $\times$   & 0.908 & 0.763 & 1.000 \\
+Full                 & \checkmark & \checkmark & 0.910 & 0.767 & 1.000 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Geometric synchronization and perceptual masking.} Finally we target the two \emph{measured}
+weaknesses. A spatial-transformer (STN) registration head re-aligns the image before decoding (aimed at
+crop/rotate), and a content-adaptive amplitude mask spends the perceptual budget where the eye is least
+sensitive (aimed at the fidelity--robustness frontier), both identity/neutral-initialized so training starts at
+the baseline. At matched PSNR the STN is \emph{worse} on every operation (it adds optimization difficulty and
+converges slower), and the mask improves some operations only by \emph{lowering PSNR}---it is a
+robustness-for-visibility trade, and it hurts blur by concentrating energy in the high-frequency texture blur
+destroys (\Cref{tab:archC}).
+
+\begin{table}[h]
+\centering
+\caption{Synchronization / masking ablation ($150$ epochs, held-out). Sync is compared at matched PSNR; the
+mask lowers PSNR (a trade, not a matched-fidelity gain).}
+\label{tab:archC}
+\small
+\begin{tabular}{llccccc}
+\toprule
+Variant & sync (STN) & mask & PSNR (dB) & rotate & crop & blur ($=$worst) \\
+\midrule
+\textbf{Baseline}   & $\times$   & $\times$   & 32.8 & \textbf{0.902} & \textbf{0.877} & \textbf{0.795} \\
+\;+ sync            & \checkmark & $\times$   & 32.9 & 0.820 & 0.798 & 0.700 \\
+\;+ mask            & $\times$   & \checkmark & 28.5 & 0.939 & 0.877 & 0.782 \\
+Full                & \checkmark & \checkmark & 28.6 & 0.915 & 0.869 & 0.789 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Reading.} Two lessons emerge. (i) The message encoding must stay content-independent. (ii) The
+\emph{decoder} is not the bottleneck: no pooling scheme recovers signal the encoder lost to an attack, and
+crop/rotation are geometric-\emph{synchronization} problems that watermark energy cannot buy back. If
+architecture is to help, it must change how embedding and extraction \emph{share information}---which motivates
+an invertible codec.
+
+% =====================================================================
+\section{An invertible codec (HELIX-INN)}
+\label{sec:inn}
+% =====================================================================
+Every variant above kept a \emph{separate} encoder and extractor---two independently-parameterized networks. We
+instead tie them with an invertible backbone, so the extractor is literally the embedder's computation run
+backward, sharing all weights. We stack additive coupling blocks over two branches, the cover $x_1$ and a
+learned secret image $x_2=\mathrm{Expand}(m)$:
+\begin{equation}
+  y_1 = x_1 + s\tanh F(x_2),\qquad y_2 = x_2 + s\tanh G(y_1),
+  \label{eq:inn}
+\end{equation}
+whose exact inverse is $x_2=y_2-s\tanh G(y_1),\ x_1=y_1-s\tanh F(x_2)$ for \emph{any} subnets $F,G$. The
+watermarked image is the cover branch $\wm=\mathrm{clip}(y_1)$; the auxiliary branch $y_2$ is not transmitted.
+The $\tanh$ bound keeps stacked blocks stable and the last convolution of each $F,G$ is zero-initialized, so
+the codec starts as the identity ($\wm=x$) and learns the mark as a refinement.
+
+\paragraph{What the invertible structure does---and does not---give (stated precisely).} The map
+\eqref{eq:inn} is a bijection of $(x_1,x_2)$ onto $(y_1,y_2)$. Detection, however, does \emph{not} have $y_2$:
+we form the extractor by running the inverse coupling on $(\hat y_1, z{=}0)$, where $\hat y_1$ is the
+(distorted) received image and $z$ substitutes for the discarded $y_2$, and read the payload from the recovered
+secret branch. Because $z{=}0\neq y_2$ in general, \emph{this is not the analytic preimage}: it is a
+\emph{learned} approximate inverse, and information carried by $y_2$ is genuinely lost. Consequently the codec
+is \textbf{not} ``information-lossless by construction,'' and robustness to distortions is \emph{trained}
+through the augmentation channel exactly as for HiDDeN. What the invertible backbone provides is an
+architectural coupling: the extractor shares every weight and feature with the embedder and computes its exact
+functional inverse (at $z{=}0$), and end-to-end training forces the encoder to route recoverable payload into
+the transmitted branch $y_1$ (the only branch the extractor sees). Our claim is therefore \emph{empirical}: a
+shared-weight invertible codec attains a better fidelity--robustness frontier than an
+independently-parameterized encoder/extractor pair (\Cref{sec:results}). We do not claim a losslessness
+theorem.
+
+\paragraph{Matched-fidelity training.} An INN has no hard residual cap, so container fidelity is set by the
+loss weight $\lambda$. To compare at the baseline's operating point we use a dual controller that adjusts
+$\lambda$ after each evaluation to hold PSNR at a target ($32$\,dB), and only select checkpoints once PSNR
+reaches it, so the comparison in \Cref{sec:results} is at \emph{matched fidelity}. Training is in fp32 with
+gradient-norm clipping (both needed for INN stability).
+
+% =====================================================================
+\section{Results}
+\label{sec:results}
+% =====================================================================
+\Cref{tab:inn} and \Cref{fig:inn} compare the invertible codec against the lean baseline at matched PSNR
+($32.9$ vs $32.5$\,dB). The codec raises worst-case bit-accuracy from $0.883$ to $0.903$ and turns blur---the
+baseline's dominant failure---from $0.883$ into $0.999$, with near-perfect noise, resize, rotate, JPEG, cutout,
+and identity; it wins $7$ of $10$ transformations. This is the one architectural change, of the seven we
+evaluated, that improves on the lean design, and it does so for the reason argued in \Cref{sec:inn}: a
+shared-weight invertible codec couples embedding and extraction far more tightly than an independent pair, and
+the tie is most valuable exactly where an independent decoder loses signal---photometric degradation.
+
+\begin{table}[h]
+\centering
+\caption{Matched-PSNR robustness ($32$-bit, held-out). The invertible codec improves worst-case bit-accuracy
+($0.883\!\to\!0.903$) and essentially eliminates the blur failure ($0.883\!\to\!0.999$), winning $7/10$
+operations. It trades the geometric-synchronization operations (crop, native-window) and detection cost. Best
+per column in bold.}
+\label{tab:inn}
+\small
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccccccccc c}
+\toprule
+ & blur & noise & rotate & resize & jpeg & identity & cutout & color & fragment & crop & worst \\
+\midrule
+Lean CNN ($32.5$ dB)        & 0.883 & 0.930 & 0.946 & 0.967 & 0.984 & 0.987 & 0.987 & \textbf{0.978} & \textbf{0.963} & \textbf{0.928} & 0.883 \\
+\textbf{HELIX-INN} ($32.9$ dB) & \textbf{0.999} & \textbf{0.987} & \textbf{0.992} & \textbf{0.999} & \textbf{0.999} & \textbf{1.000} & \textbf{0.999} & 0.962 & 0.906 & 0.903 & \textbf{0.903} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.86\linewidth]{fig_inn_vs_baseline.pdf}
+\caption{Matched-PSNR per-transform bit-accuracy, invertible codec vs.\ lean CNN. The shared-weight invertible
+codec is far more robust to \emph{photometric} distortions---most strikingly blur ($0.883\!\to\!0.999$)---and
+to noise, rotation, rescaling and JPEG. The CNN keeps a small edge on the \emph{geometric-synchronization}
+operations (crop, native-window), which no watermark-energy budget resolves (\Cref{sec:study}).}
+\label{fig:inn}
+\end{figure}
+
+\paragraph{Fidelity.} \Cref{fig:residual} shows the watermark residual at $32.9$\,dB: a faint, texture-following
+pattern that leaves the container perceptually unchanged despite the robustness above.
+
+\begin{figure}[h]
+\centering
+% To finalize: drop inn_residual.png into the folder and replace the \PH box with:
+% \includegraphics[width=0.82\linewidth]{inn_residual.png}
+\PH{4.2cm}{cover~$\big/$~watermarked container~$\big/$~amplified residual $|\wm-x|$ at $32.9$\,dB.\\[2pt]
+\normalfont\footnotesize (Place \texttt{inn\_residual.png} here and swap this box for
+\texttt{\textbackslash includegraphics}.)}
+\caption{HELIX-INN fidelity at matched PSNR: cover, watermarked container, and amplified residual. The mark is
+imperceptible yet survives blur, JPEG and noise almost perfectly (\Cref{tab:inn}).}
+\label{fig:residual}
+\end{figure}
+
+% =====================================================================
+\section{Head-free detection}
+\label{sec:detect}
+% =====================================================================
+Presence detection uses the payload itself, not a separate validity head (which we found unstable). Given a
+claimed identifier, we decode and count agreeing bits: a watermarked image matches ${\approx}L$ of $L$ bits, a
+clean image ${\approx}L/2$ (chance), so the match count separates the populations. Across all models here the
+watermarked mean is $\approx 32/32$ vs.\ clean $\approx 16/32$, giving detection AUROC and TPR@$1\%$FPR
+${\approx}1.0$; even at $0.83$ bit-accuracy the AUROC is $0.999$. This statistic is read from the same forward
+pass used for attribution, at no extra cost.
+
+% =====================================================================
+\section{Real-image demonstration and comparison to SynthID}
+\label{sec:realimg}
+% =====================================================================
+Beyond the held-out aggregate metrics, we verify the codec end-to-end on real photographs. We embed a
+\emph{chosen} $32$-bit identifier (\texttt{0xC0FFEE}) at native $512{\times}512$ resolution, save the
+watermarked file, and decode it back with the released detector---no reference image
+and no side information beyond the claimed identifier. \Cref{tab:realdet} shows a clean present/absent
+separation: watermarked images recover the identifier at bit-accuracy $0.97$--$1.00$ (the cat \emph{exactly},
+\texttt{0xC0FFEE}), while the same images \emph{without} the mark decode at $0.50$--$0.53$---chance---against
+the claimed identifier. The model was trained at $128^2$ yet decodes at $512^2$ (it is fully convolutional),
+confirming resolution transfer.
+
+\begin{table}[h]
+\centering
+\caption{Real-image detection at native $512{\times}512$ (lean CNN codec, identifier \texttt{0xC0FFEE}).
+Watermarked images recover the identifier (near-)exactly; the same images without the mark sit at chance
+against the claimed identifier---a clean present/absent test. Fidelity is PSNR${\approx}33$\,dB, but SSIM is
+only ${\approx}0.75$: this robustness-tuned baseline saturates its $\pm8/255$ residual, so the mark is
+\emph{perceptible} (see below).}
+\label{tab:realdet}
+\small
+\begin{tabular}{lccccc}
+\toprule
+Image ($512^2$) & watermarked bit-acc & recovered id & clean bit-acc & PSNR (dB) & SSIM \\
+\midrule
+cat        & \textbf{1.000} & \texttt{0xC0FFEE} (exact) & 0.531 & 33.3 & 0.776 \\
+building   & 0.969 & \texttt{0xC07FEE} & 0.531 & 33.1 & 0.794 \\
+landscape  & 0.969 & \texttt{0xC07FEE} & 0.500 & 33.0 & 0.710 \\
+\midrule
+\emph{mean} & \emph{0.979} & --- & \emph{0.521} & \emph{33.1} & \emph{0.760} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Comparison to SynthID (trust model and fidelity, not a detection race).} SynthID~\cite{synthid} is
+the closest deployed system---a learned pixel-space watermark for generated images---and the natural reference
+for our codec. The comparison is one of \emph{trust model} and \emph{fidelity}, not a head-to-head detection
+number, because SynthID's detector is closed and cannot be decoded by a third party. \Cref{tab:synthid}
+summarizes it honestly. Our codec's advantage is that it is \emph{open and self-hostable}: anyone with the
+released weights can both embed and verify, and recover a multi-bit identifier exactly from a real image
+(\Cref{tab:realdet}); SynthID verification is issuer-only. Both are pixel-domain and share the fundamental
+limit that full regeneration removes them~\cite{zhao2024removable}. We are equally explicit about where SynthID
+is \emph{better}: it is essentially imperceptible, whereas our robustness-tuned baseline is visibly marked
+(SSIM ${\approx}0.75$). Closing that fidelity gap---via the invertible codec at matched PSNR (\Cref{sec:inn}),
+the hard residual cap, and a perceptual (SSIM) training term---is exactly the direction of this work; we do not
+claim to match SynthID's imperceptibility in the robustness-tuned configuration measured here.
+
+\begin{table}[h]
+\centering
+\caption{Property comparison with SynthID. A qualitative, honestly-scoped positioning: our contribution is an
+\emph{open} learned watermark, not a claim of superior imperceptibility.}
+\label{tab:synthid}
+\small
+\begin{tabular}{l c >{\raggedright\arraybackslash}p{5.2cm}}
+\toprule
+Property & SynthID~\cite{synthid} & Ours (learned, open) \\
+\midrule
+Modality                          & pixel-domain          & pixel-domain \\
+Weights / detector                & closed (issuer-only)  & \textbf{open, self-hostable} \\
+Third-party verification          & no                    & \textbf{yes} \\
+Multi-bit id recovery (real image)& (closed)              & \textbf{yes} (\texttt{0xC0FFEE}, acc $0.97$--$1.0$) \\
+Imperceptibility                  & \textbf{imperceptible}& visible here (SSIM $0.75$); improved in \Cref{sec:inn} \\
+Robust to common transforms       & yes                   & yes (blur/JPEG/noise/crop) \\
+Survives full regeneration        & no                    & no \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=\linewidth]{fig_learned_comparison.png}
+\caption{Visual comparison at $512^2$ on three scenes. \emph{Original}; \emph{ours} (the open learned
+watermark, identifier \texttt{0xC0FFEE}, recovered exactly---\Cref{tab:realdet}); the amplified residual
+$|\wm-x|\!\times\!15$; and \emph{OpenAI\,+\,SynthID}. The residual column makes the honest trade explicit: our
+robustness-tuned mark is a texture-following residual capped at $\pm8/255$ that is faintly visible on smooth
+regions (SSIM ${\approx}0.76$), whereas SynthID is imperceptible. Our advantage is being \emph{open and
+publicly verifiable} (\Cref{tab:synthid}), not superior imperceptibility; closing the fidelity gap is the role
+of the invertible codec and the perceptual training term (\Cref{sec:inn}).}
+\label{fig:synthid}
+\end{figure}
+
+% =====================================================================
+\section{Limitations}
+\label{sec:limits}
+% =====================================================================
+\paragraph{Pixel-domain scope.} Like all pixel-space watermarks, the mark is a residual on decoded pixels and
+is removed by full generative re-synthesis (regeneration)~\cite{zhao2024removable}; we make no claim against
+it. Robustness here means the value-preserving photometric and geometric transforms watermarks are meant to
+survive.
+\paragraph{Geometric synchronization.} The invertible codec's one weakness is crop and native-window cropping,
+where the lean CNN is modestly better. These are synchronization problems; a deterministic registration search
+at detection (as in classical spread-spectrum) is the natural remedy and is orthogonal to the codec.
+\paragraph{Detection cost.} Detection runs a forward and inverse pass ($\approx2.4$\,ms/image) versus the
+CNN's single pass ($0.13$\,ms); both are real-time, but the CNN is preferable when latency dominates. Crop
+accuracy is also somewhat noisy across checkpoints; we report the selected checkpoint and release the full
+curves.
+\paragraph{Single operating point.} We compare at one PSNR ($\approx32$\,dB) and one payload ($32$ bits); a
+full frontier sweep (PSNR and capacity) is future work, as is larger-resolution and print--recapture
+evaluation.
+
+% =====================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+% =====================================================================
+We asked whether architecture helps a lean learned watermark beyond a strong baseline, under matched fidelity.
+The honest answer is mostly no---six intuitive elaborations do not improve worst-case robustness, and
+content-conditioning breaks training---with one clear exception. A shared-weight invertible codec, whose
+extractor is the exact functional inverse of the embedder (evaluated with the auxiliary branch zeroed, hence a
+\emph{learned} not analytic recovery), improves the fidelity--robustness frontier at matched PSNR, raising
+worst-case bit-accuracy to $0.903$ and turning blur from the dominant failure into a near-non-issue. The result
+comes with a faithful differentiable JPEG that itself closes most of the JPEG gap, and a head-free detector.
+We release the lean baseline, all six ablations, and the invertible codec as runnable notebooks with fixed
+seeds, so each table reproduces on a held-out split.
+
+% =====================================================================
+\begin{thebibliography}{99}
+\small
+\bibitem{zhu2018hidden} J.\ Zhu, R.\ Kaplan, J.\ Johnson, L.\ Fei-Fei. ``HiDDeN: Hiding Data With Deep
+Networks.'' \emph{ECCV}, 2018.
+\bibitem{jia2021mbrs} Z.\ Jia, H.\ Fang, W.\ Zhang. ``MBRS: Enhancing Robustness of DNN-based Watermarking by
+Mini-Batch of Real and Simulated JPEG Compression.'' \emph{ACM Multimedia}, 2021.
+\bibitem{tancik2020stegastamp} M.\ Tancik, B.\ Mildenhall, R.\ Ng. ``StegaStamp: Invisible Hyperlinks in
+Physical Photographs.'' \emph{CVPR}, 2020.
+\bibitem{fernandez2023stable} P.\ Fernandez, G.\ Couairon, H.\ J\'egou, M.\ Douze, T.\ Furon. ``The Stable
+Signature: Rooting Watermarks in Latent Diffusion Models.'' \emph{ICCV}, 2023.
+\bibitem{synthid} S.\ Dathathri, et al. ``Scalable Watermarking for Identifying Large Language Model Outputs
+(SynthID).'' \emph{Nature}, 2024.
+\bibitem{shin2017diffjpeg} R.\ Shin, D.\ Song. ``JPEG-resistant Adversarial Images.'' \emph{NeurIPS Workshop
+on Machine Learning and Computer Security}, 2017.
+\bibitem{dinh2017realnvp} L.\ Dinh, J.\ Sohl-Dickstein, S.\ Bengio. ``Density Estimation using Real NVP.''
+\emph{ICLR}, 2017.
+\bibitem{jing2021hinet} J.\ Jing, X.\ Deng, M.\ Xu, J.\ Wang, Z.\ Guan. ``HiNet: Deep Image Hiding by
+Invertible Network.'' \emph{ICCV}, 2021.
+\bibitem{zhao2024removable} X.\ Zhao, K.\ Zhang, Z.\ Su, S.\ Vasan, I.\ Grishchenko, C.\ Kruegel, G.\ Vigna,
+Y.-X.\ Wang, L.\ Li. ``Invisible Image Watermarks Are Provably Removable Using Generative AI.''
+\emph{NeurIPS}, 2024.
+\end{thebibliography}
+
+\end{document}
